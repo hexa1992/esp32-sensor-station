@@ -14,19 +14,9 @@ Der SHT45 verwendet die feste I²C-Adresse `0x44`. Beim LM75 ist `0x48` die Stan
 
 Beim Adafruit ESP32 Feather HUZZAH32 liegt die Akkumessung üblicherweise auf `A13`/GPIO35 über einen 1:2-Spannungsteiler. Falls du ein anderes Board verwendest, passe `VBATPIN` und `BATTERY_DIVIDER` in `src/main.cpp` an.
 
-## Gehäusedateien
+## Gehäuse
 
-Die 3D-Dateien für das Gehäuse liegen unter `hardware/enclosure/`.
-
-Empfohlene Ablage:
-
-- `hardware/enclosure/fusion/` für Fusion-360-Dateien (`.f3d` oder `.f3z`)
-- `hardware/enclosure/step/` für universelle CAD-Dateien (`.step`)
-- `hardware/enclosure/stl/` für einzelne Druckteile (`.stl`)
-- `hardware/enclosure/3mf/` für komplette Druckprojekte (`.3mf`)
-- `hardware/enclosure/images/` für Fotos, Renderings oder Einbauansichten
-
-Firmware-Binaries sollten nicht direkt ins Repository committed werden. Für fertige Versionen eignet sich der Bereich `Releases` auf GitHub.
+CAD- und 3D-Druckdateien für das Gehäuse befinden sich im Ordner `hardware/enclosure/`.
 
 ## Akku-Kalibrierung
 
