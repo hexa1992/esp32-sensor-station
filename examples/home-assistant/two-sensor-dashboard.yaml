@@ -1,0 +1,160 @@
+type: vertical-stack
+cards:
+  - type: markdown
+    content: |
+      # 🌡️ Klima & Sensoren
+      **Wohnbereich** und **Bierkühlschrank** auf einen Blick.
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: entity
+        entity: sensor.sht45_station_temperatur
+        name: Wohnbereich
+        icon: mdi:sofa
+      - type: entity
+        entity: sensor.bierkuhlschrank_temperatur
+        name: Bierkühlschrank
+        icon: mdi:fridge
+  - type: markdown
+    content: |
+      ### 🛋️ Wohnbereich
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: gauge
+        entity: sensor.sht45_station_temperatur
+        name: Temp.
+        min: 10
+        max: 35
+        needle: true
+        severity:
+          green: 18
+          yellow: 24
+          red: 28
+      - type: gauge
+        entity: sensor.sht45_station_luftfeuchte
+        name: Feuchte
+        min: 20
+        max: 80
+        needle: true
+        severity:
+          green: 35
+          yellow: 60
+          red: 75
+      - type: gauge
+        entity: sensor.sht45_station_taupunkt
+        name: Taupunkt
+        min: -5
+        max: 25
+        needle: true
+        severity:
+          green: 0
+          yellow: 16
+          red: 20
+      - type: gauge
+        entity: sensor.sht45_station_akku
+        name: Akku
+        min: 0
+        max: 100
+        needle: true
+        severity:
+          red: 0
+          yellow: 25
+          green: 60
+  - type: entities
+    show_header_toggle: false
+    entities:
+      - entity: sensor.sht45_station_akkuspannung
+        name: Akkuspannung
+        icon: mdi:battery-high
+      - entity: sensor.sht45_station_wlan_signal
+        name: WLAN Signal
+        icon: mdi:wifi
+  - type: markdown
+    content: |
+      #### Verlauf · letzte 24 h
+  - type: history-graph
+    hours_to_show: 24
+    entities:
+      - entity: sensor.sht45_station_temperatur
+        name: Temp.
+      - entity: sensor.sht45_station_taupunkt
+        name: Taupunkt
+  - type: history-graph
+    hours_to_show: 24
+    entities:
+      - entity: sensor.sht45_station_luftfeuchte
+        name: Feuchte
+  - type: markdown
+    content: |
+      ### 🍺 Bierkühlschrank
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: gauge
+        entity: sensor.bierkuhlschrank_temperatur
+        name: Temp.
+        min: -5
+        max: 15
+        needle: true
+        severity:
+          green: 0
+          yellow: 8
+          red: 12
+      - type: gauge
+        entity: sensor.bierkuhlschrank_luftfeuchte
+        name: Feuchte
+        min: 20
+        max: 100
+        needle: true
+        severity:
+          green: 35
+          yellow: 70
+          red: 85
+      - type: gauge
+        entity: sensor.bierkuhlschrank_taupunkt
+        name: Taupunkt
+        min: -20
+        max: 10
+        needle: true
+        severity:
+          green: -20
+          yellow: 0
+          red: 5
+      - type: gauge
+        entity: sensor.bierkuhlschrank_akku
+        name: Akku
+        min: 0
+        max: 100
+        needle: true
+        severity:
+          red: 0
+          yellow: 25
+          green: 60
+  - type: entities
+    show_header_toggle: false
+    entities:
+      - entity: sensor.bierkuhlschrank_akkuspannung
+        name: Akkuspannung
+        icon: mdi:battery-high
+      - entity: sensor.bierkuhlschrank_wlan_signal
+        name: WLAN Signal
+        icon: mdi:wifi
+  - type: markdown
+    content: |
+      #### Verlauf · letzte 24 h
+  - type: history-graph
+    hours_to_show: 24
+    entities:
+      - entity: sensor.bierkuhlschrank_temperatur
+        name: Temp.
+      - entity: sensor.bierkuhlschrank_taupunkt
+        name: Taupunkt
+  - type: history-graph
+    hours_to_show: 24
+    entities:
+      - entity: sensor.bierkuhlschrank_luftfeuchte
+        name: Feuchte

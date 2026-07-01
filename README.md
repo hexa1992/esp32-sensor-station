@@ -165,6 +165,14 @@ Home Assistant erhält folgende Entitäten:
 
 Die Discovery-Nachrichten werden retained veröffentlicht und bei jedem Messzyklus aktualisiert. Dadurch ersetzt eine neue Firmware auch fehlerhafte ältere Discovery-Daten automatisch.
 
+## Home Assistant Dashboard
+
+Ein Beispiel-Dashboard für zwei Sensorstationen liegt unter [`examples/home-assistant/two-sensor-dashboard.yaml`](examples/home-assistant/two-sensor-dashboard.yaml).
+
+![Home Assistant Dashboard Vorschau](examples/home-assistant/images/two-sensor-dashboard-preview.png)
+
+[Vollständigen Screenshot öffnen](examples/home-assistant/images/two-sensor-dashboard-full.png)
+
 ## Laufzeit
 
 Die Laufzeitprognose in der Webseite ist eine Näherung für den Akku und kann im Bereich `MQTT & Betrieb` kalibriert werden. Standardmäßig rechnet die Firmware mit 500 mAh Nennkapazität, 85 Prozent nutzbarer Kapazität, 140 mA Wachstrom, 2 Sekunden Wachzeit pro Messung und 0,26 mA Deep-Sleep-Strom. Die echte Wachzeit wird im MQTT-State als `awake_seconds` veröffentlicht und kann zur Feinabstimmung übernommen werden. Für mehrere Wochen Laufzeit solltest du mit größeren Intervallen arbeiten, z.B. 15 bis 60 Minuten, und den ESP im Batterie-Betrieb lassen.
