@@ -7,13 +7,16 @@
 #include <WiFi.h>
 #include <Wire.h>
 #include <esp_sleep.h>
+#include <esp_ota_ops.h>
 #include <esp_wifi.h>
 #include <uri/UriGlob.h>
+#include <cstddef>
 #include <cstring>
 #include <math.h>
+#include <stdlib.h>
 
 #include "version.h"
-#include "web_page.h"
+#include "web_assets_gzip.h"
 
 #ifndef VBATPIN
 #if defined(A13)
@@ -41,9 +44,30 @@ constexpr uint32_t WIFI_CREDENTIAL_TEST_TIMEOUT_MS = 20000;
 constexpr uint32_t WIFI_FAILURE_RECONNECT_DELAY_MS = 1200;
 constexpr uint32_t MQTT_CONNECT_TIMEOUT_MS = 6000;
 constexpr uint32_t MQTT_ACK_TIMEOUT_MS = 3000;
+constexpr uint32_t MQTT_DNS_RESERVE_MS = 16000;
+constexpr uint32_t LOW_POWER_WIFI_TIMEOUT_MS = 15000;
+constexpr uint32_t LOW_POWER_WAKE_BUDGET_MS = 45000;
+constexpr uint32_t MQTT_RETRY_BACKOFF_MS = 400;
+constexpr uint32_t MQTT_RETRY_MIN_BUDGET_MS = 5000;
+constexpr uint8_t MQTT_SCHEMA_VERSION = 1;
+constexpr uint16_t CONFIG_SCHEMA_VERSION = 1;
+constexpr uint32_t CONFIG_RECORD_MAGIC = 0x45535343;
+constexpr const char *CONFIG_SLOT_A_KEY = "cfgA";
+constexpr const char *CONFIG_SLOT_B_KEY = "cfgB";
+constexpr const char *CONFIG_ACTIVE_KEY = "cfgActive";
+constexpr uint32_t RELIABILITY_RTC_MAGIC = 0x45535231;
+constexpr uint32_t RELIABILITY_CHECKPOINT_MAGIC = 0x45534350;
+constexpr uint16_t RELIABILITY_CHECKPOINT_VERSION = 1;
+constexpr const char *RELIABILITY_CHECKPOINT_KEY = "relDiag";
+constexpr uint32_t RELIABILITY_SUCCESS_CHECKPOINT_INTERVAL = 96;
+constexpr uint32_t RELIABILITY_FAILURE_CHECKPOINT_INTERVAL = 16;
+constexpr uint32_t HA_DISCOVERY_REFRESH_SECONDS = 86400;
+constexpr uint32_t HA_DISCOVERY_MIN_EXPIRE_SECONDS = 300;
+constexpr uint32_t HA_DISCOVERY_RTC_MAGIC = 0x48414431;
 constexpr uint8_t MEASUREMENT_SAMPLE_COUNT = 7;
 constexpr uint32_t MEASUREMENT_SAMPLE_GAP_MS = 90;
 constexpr uint32_t MEASUREMENT_SETTLE_MS = 250;
+constexpr uint64_t LOW_POWER_STARTUP_SLEEP_US = 1000000ULL;
 constexpr uint8_t RSSI_SAMPLE_COUNT = 5;
 constexpr uint32_t RSSI_SAMPLE_GAP_MS = 40;
 constexpr uint32_t MIN_MEASUREMENT_INTERVAL_SEC = 60;
@@ -80,9 +104,17 @@ constexpr uint8_t SHT45_MEASURE_HIGH_PRECISION = 0xFD;
 constexpr const char *AP_PASSWORD = "sht45-setup";
 constexpr const char *DEVICE_NAME = "ESP32 SHT45";
 constexpr const char *MDNS_NAME = "sht45";
-constexpr const char *OTA_PASSWORD = "sht45-update";
-constexpr const char *DEFAULT_MQTT_TOPIC_PREFIX = "sht45";
+constexpr const char *AUTHORIZATION_HEADER = "Authorization";
+constexpr const char *FIRMWARE_SIZE_HEADER = "X-Firmware-Size";
+constexpr const char *DEFAULT_MQTT_TOPIC_ROOT = "sensor-station";
+constexpr const char *LEGACY_MQTT_TOPIC_PREFIX = "sht45";
 constexpr const char *FACTORY_SLEEP_SEEN_KEY = "factorySeen";
+constexpr const char *INTEGRATION_ID_KEY = "integrationId";
+constexpr const char *HA_DISCOVERY_DIRTY_KEY = "haDirty";
+constexpr const char *HA_DISCOVERY_CLEANUP_KEY = "haCleanup";
+constexpr const char *HA_DISCOVERY_FIRMWARE_KEY = "haFwVer";
+constexpr const char *MQTT_META_DIRTY_KEY = "mqttMetaDirty";
+constexpr const char *MQTT_META_FIRMWARE_KEY = "mqttMetaFw";
 constexpr uint16_t DEFAULT_MQTT_PORT = 1883;
 constexpr size_t DEBUG_LOG_CAPACITY = 6144;
 constexpr uint8_t STATUS_LED_PIN = 13;
@@ -141,6 +173,97 @@ struct RuntimeSettings
   float estimatedSleepCurrentMa;
 };
 
+enum class CycleError : uint8_t
+{
+  None,
+  SensorNotFound,
+  SensorNoValidSamples,
+  SensorReadFailed,
+  BatteryReadFailed,
+  WifiSsidNotFound,
+  WifiAuthFailed,
+  WifiTimeout,
+  DnsFailed,
+  BrokerConnectFailed,
+  MqttConnackTimeout,
+  MqttAuthFailed,
+  MqttRejected,
+  MqttProtocolError,
+  MqttWriteFailed,
+  MqttPubackTimeout,
+  WakeBudgetExhausted,
+};
+
+struct ConfigRecordV1
+{
+  uint32_t magic;
+  uint16_t schemaVersion;
+  uint16_t recordSize;
+  uint32_t generation;
+  uint8_t setupDone;
+  char ssid[33];
+  char wifiPassword[65];
+  char deviceName[41];
+  char mdnsName[32];
+  char adminPassword[65];
+  char sensorType[8];
+  uint8_t sensorAddress;
+  int32_t wifiTxPower;
+  uint32_t idleSleepMinutes;
+  uint8_t statusLedEnabled;
+  uint32_t statusLedDurationSeconds;
+  char mqttHost[129];
+  uint16_t mqttPort;
+  char mqttUser[65];
+  char mqttPassword[129];
+  char mqttTopic[129];
+  uint8_t mqttRetain;
+  uint8_t haDiscovery;
+  uint32_t intervalSec;
+  uint8_t lowPowerEnabled;
+  float batteryCapacityMah;
+  float batteryUsablePercent;
+  float estimatedActiveCurrentMa;
+  float estimatedActiveSeconds;
+  float estimatedSleepCurrentMa;
+  float batteryCalibrationFactor;
+  float batteryFullVoltage;
+  uint32_t crc32;
+};
+
+struct ReliabilityCounters
+{
+  uint32_t magic;
+  uint16_t version;
+  uint16_t reserved;
+  uint32_t successfulCycles;
+  uint32_t failedCycles;
+  uint32_t consecutiveFailures;
+  uint32_t wifiFailures;
+  uint32_t dnsFailures;
+  uint32_t brokerFailures;
+  uint32_t mqttFailures;
+  uint32_t pubackFailures;
+  uint32_t wakeBudgetFailures;
+  uint32_t lastAwakeMs;
+  CycleError lastError;
+};
+
+struct ReliabilityCheckpointV1
+{
+  uint32_t magic;
+  uint16_t version;
+  uint16_t recordSize;
+  ReliabilityCounters counters;
+  uint32_t crc32;
+};
+
+struct MqttOperationContext
+{
+  uint32_t deadlineMs;
+  CycleError error;
+};
+
 static const BatteryPoint BATTERY_CURVE[] = {
     {3.20f, 0.0f},
     {3.45f, 5.0f},
@@ -157,6 +280,10 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences preferences;
 
+ConfigRecordV1 deviceConfiguration = {};
+bool configurationLoaded = false;
+uint8_t configurationActiveSlot = 0xFF;
+
 String preferenceString(const char *key, const String &fallback = "")
 {
   return preferences.isKey(key) ? preferences.getString(key, fallback) : fallback;
@@ -166,6 +293,9 @@ String apSsid;
 String hostName;
 String mdnsHostName = MDNS_NAME;
 String deviceDisplayName = "SHT45 Station";
+String deviceHardwareId;
+String homeAssistantIntegrationId;
+String mqttBrokerClientId;
 String adminPassword;
 String savedSsid;
 String savedPassword;
@@ -184,6 +314,10 @@ bool wasStationConnected = false;
 bool otaAuthorized = false;
 bool otaHasError = false;
 bool otaShouldRestart = false;
+bool otaUpdateStarted = false;
+size_t otaExpectedSize = 0;
+size_t otaBytesReceived = 0;
+uint16_t otaHttpStatus = 500;
 bool lowPowerCycleScheduled = false;
 bool statusLedActive = false;
 bool statusLedTestActive = false;
@@ -231,6 +365,12 @@ uint32_t wifiCredentialTestAt = 0;
 uint32_t wifiCredentialTestStartedAt = 0;
 uint8_t wifiScanRecoveryAttempts = 0;
 
+RTC_DATA_ATTR uint32_t haDiscoveryRtcMagic = 0;
+RTC_DATA_ATTR uint32_t haDiscoveryElapsedSeconds = HA_DISCOVERY_REFRESH_SECONDS;
+RTC_DATA_ATTR uint32_t measurementSequence = 0;
+RTC_DATA_ATTR bool mqttMetaPowerOnPending = true;
+RTC_DATA_ATTR ReliabilityCounters reliabilityCounters = {};
+
 void setupRoutes();
 void sendJson(uint16_t status, const String &json);
 void connectStation();
@@ -260,6 +400,8 @@ void handleI2cScan();
 void handleStatusLedTest();
 void handleAuthCheck();
 bool performLowPowerCycle();
+void markHomeAssistantDiscoveryDirty();
+void markMqttMetaDirty();
 void updateSensor(bool force = false);
 void updateBattery(bool force = false);
 
@@ -481,6 +623,371 @@ void debugLog(const String &message)
   appendDebugLog(message);
 }
 
+template <size_t N>
+void copyConfigurationString(char (&destination)[N], const String &value)
+{
+  memset(destination, 0, N);
+  size_t length = min(value.length(), N - 1);
+  memcpy(destination, value.c_str(), length);
+}
+
+uint32_t configurationCrc32(const ConfigRecordV1 &record)
+{
+  const uint8_t *data = reinterpret_cast<const uint8_t *>(&record);
+  size_t length = offsetof(ConfigRecordV1, crc32);
+  uint32_t crc = 0xFFFFFFFFUL;
+  for (size_t index = 0; index < length; index++)
+  {
+    crc ^= data[index];
+    for (uint8_t bit = 0; bit < 8; bit++)
+      crc = (crc >> 1) ^ (0xEDB88320UL & (0UL - (crc & 1UL)));
+  }
+  return ~crc;
+}
+
+uint32_t reliabilityCheckpointCrc32(const ReliabilityCheckpointV1 &record)
+{
+  const uint8_t *data = reinterpret_cast<const uint8_t *>(&record);
+  size_t length = offsetof(ReliabilityCheckpointV1, crc32);
+  uint32_t crc = 0xFFFFFFFFUL;
+  for (size_t index = 0; index < length; index++)
+  {
+    crc ^= data[index];
+    for (uint8_t bit = 0; bit < 8; bit++)
+      crc = (crc >> 1) ^ (0xEDB88320UL & (0UL - (crc & 1UL)));
+  }
+  return ~crc;
+}
+
+bool configurationRecordIsValid(const ConfigRecordV1 &record)
+{
+  return record.magic == CONFIG_RECORD_MAGIC &&
+         record.schemaVersion == CONFIG_SCHEMA_VERSION &&
+         record.recordSize == sizeof(ConfigRecordV1) &&
+         record.crc32 == configurationCrc32(record);
+}
+
+void setConfigurationDefaults(ConfigRecordV1 &record)
+{
+  memset(&record, 0, sizeof(record));
+  record.magic = CONFIG_RECORD_MAGIC;
+  record.schemaVersion = CONFIG_SCHEMA_VERSION;
+  record.recordSize = sizeof(ConfigRecordV1);
+  copyConfigurationString(record.sensorType, "sht45");
+  record.sensorAddress = DEFAULT_SHT45_ADDRESS;
+  record.wifiTxPower = WIFI_POWER_19_5dBm;
+  record.idleSleepMinutes = DEFAULT_IDLE_SLEEP_MINUTES;
+  record.statusLedEnabled = 1;
+  record.statusLedDurationSeconds = DEFAULT_STATUS_LED_DURATION_SECONDS;
+  record.mqttPort = DEFAULT_MQTT_PORT;
+  record.haDiscovery = 1;
+  record.intervalSec = DEFAULT_MEASUREMENT_INTERVAL_SEC;
+  record.batteryCapacityMah = DEFAULT_BATTERY_CAPACITY_MAH;
+  record.batteryUsablePercent = DEFAULT_BATTERY_USABLE_PERCENT;
+  record.estimatedActiveCurrentMa = DEFAULT_EST_ACTIVE_CURRENT_MA;
+  record.estimatedActiveSeconds = DEFAULT_EST_ACTIVE_SECONDS;
+  record.estimatedSleepCurrentMa = DEFAULT_EST_SLEEP_CURRENT_MA;
+  record.batteryCalibrationFactor = 1.0f;
+  record.batteryFullVoltage = DEFAULT_BATTERY_FULL_VOLTAGE;
+}
+
+bool legacyConfigurationExists()
+{
+  return preferences.isKey("setupDone") || preferences.isKey("ssid") ||
+         preferences.isKey("adminPass") || preferences.isKey("mdnsName") ||
+         preferences.isKey("deviceName") || preferences.isKey("sensorType");
+}
+
+void loadLegacyConfiguration(ConfigRecordV1 &record)
+{
+  setConfigurationDefaults(record);
+  record.setupDone = preferences.getBool("setupDone", false);
+  copyConfigurationString(record.ssid, preferences.getString("ssid", ""));
+  copyConfigurationString(record.wifiPassword, preferences.getString("password", ""));
+  copyConfigurationString(record.deviceName, preferences.getString("deviceName", ""));
+  copyConfigurationString(record.mdnsName, preferences.getString("mdnsName", ""));
+  copyConfigurationString(record.adminPassword, preferences.getString("adminPass", ""));
+  copyConfigurationString(record.sensorType, preferences.getString("sensorType", "sht45"));
+  record.sensorAddress = static_cast<uint8_t>(preferences.getUInt("sensorAddr", DEFAULT_SHT45_ADDRESS));
+  record.wifiTxPower = preferences.getInt("wifiPower", WIFI_POWER_19_5dBm);
+  record.idleSleepMinutes = preferences.getUInt("idleSleepMin", DEFAULT_IDLE_SLEEP_MINUTES);
+  record.statusLedEnabled = preferences.getBool("statusLed", true);
+  record.statusLedDurationSeconds = preferences.getUInt("ledDuration", DEFAULT_STATUS_LED_DURATION_SECONDS);
+  copyConfigurationString(record.mqttHost, preferences.getString("mqttHost", ""));
+  record.mqttPort = static_cast<uint16_t>(preferences.getUInt("mqttPort", DEFAULT_MQTT_PORT));
+  copyConfigurationString(record.mqttUser, preferences.getString("mqttUser", ""));
+  copyConfigurationString(record.mqttPassword, preferences.getString("mqttPass", ""));
+  copyConfigurationString(record.mqttTopic, preferences.getString("mqttTopic", ""));
+  record.mqttRetain = preferences.getBool("mqttRetain", false);
+  record.haDiscovery = preferences.getBool("haDisc", true);
+  record.intervalSec = preferences.getULong("intervalSec", DEFAULT_MEASUREMENT_INTERVAL_SEC);
+  record.lowPowerEnabled = preferences.getBool("lowPower", false);
+  record.batteryCapacityMah = preferences.getFloat("batCapMah", DEFAULT_BATTERY_CAPACITY_MAH);
+  record.batteryUsablePercent = preferences.getFloat("batUsePct", DEFAULT_BATTERY_USABLE_PERCENT);
+  record.estimatedActiveCurrentMa = preferences.getFloat("actCurMa", DEFAULT_EST_ACTIVE_CURRENT_MA);
+  record.estimatedActiveSeconds = preferences.getFloat("actSec", DEFAULT_EST_ACTIVE_SECONDS);
+  record.estimatedSleepCurrentMa = preferences.getFloat("slpCurMa", DEFAULT_EST_SLEEP_CURRENT_MA);
+  record.batteryCalibrationFactor = preferences.getFloat("batCal", 1.0f);
+  record.batteryFullVoltage = preferences.getFloat("batFullV", DEFAULT_BATTERY_FULL_VOLTAGE);
+}
+
+bool readConfigurationSlot(const char *key, ConfigRecordV1 &record)
+{
+  if (!preferences.isKey(key))
+    return false;
+  if (preferences.getBytesLength(key) != sizeof(ConfigRecordV1))
+    return false;
+  if (preferences.getBytes(key, &record, sizeof(record)) != sizeof(record))
+    return false;
+  return configurationRecordIsValid(record);
+}
+
+bool commitConfiguration(const ConfigRecordV1 &candidate)
+{
+  ConfigRecordV1 record = candidate;
+  record.magic = CONFIG_RECORD_MAGIC;
+  record.schemaVersion = CONFIG_SCHEMA_VERSION;
+  record.recordSize = sizeof(ConfigRecordV1);
+  record.generation = configurationLoaded ? deviceConfiguration.generation + 1 : 1;
+  if (record.generation == 0)
+    record.generation = 1;
+  record.crc32 = configurationCrc32(record);
+
+  uint8_t targetSlot = configurationActiveSlot == 0 ? 1 : 0;
+  const char *targetKey = targetSlot == 0 ? CONFIG_SLOT_A_KEY : CONFIG_SLOT_B_KEY;
+  if (preferences.putBytes(targetKey, &record, sizeof(record)) != sizeof(record))
+  {
+    debugLog("Konfiguration konnte nicht in den inaktiven Speicherplatz geschrieben werden");
+    return false;
+  }
+
+  ConfigRecordV1 verified = {};
+  if (!readConfigurationSlot(targetKey, verified) || verified.generation != record.generation)
+  {
+    debugLog("Pruefung der neu geschriebenen Konfiguration fehlgeschlagen");
+    return false;
+  }
+
+  if (preferences.putUChar(CONFIG_ACTIVE_KEY, targetSlot) != sizeof(uint8_t))
+  {
+    debugLog("Aktiver Konfigurationsspeicherplatz konnte nicht markiert werden");
+    return false;
+  }
+
+  deviceConfiguration = verified;
+  configurationLoaded = true;
+  configurationActiveSlot = targetSlot;
+  return true;
+}
+
+void initializeConfigurationStore()
+{
+  setConfigurationDefaults(deviceConfiguration);
+  ConfigRecordV1 slotA = {};
+  ConfigRecordV1 slotB = {};
+  bool validA = readConfigurationSlot(CONFIG_SLOT_A_KEY, slotA);
+  bool validB = readConfigurationSlot(CONFIG_SLOT_B_KEY, slotB);
+  uint8_t preferredSlot = preferences.getUChar(CONFIG_ACTIVE_KEY, 0xFF);
+
+  if (validA || validB)
+  {
+    if (validA && validB && slotA.generation == slotB.generation)
+      configurationActiveSlot = preferredSlot <= 1 ? preferredSlot : 0;
+    else if (validA && (!validB || static_cast<int32_t>(slotA.generation - slotB.generation) > 0))
+      configurationActiveSlot = 0;
+    else
+      configurationActiveSlot = 1;
+    deviceConfiguration = configurationActiveSlot == 0 ? slotA : slotB;
+    configurationLoaded = true;
+    debugLog("Konfiguration v" + String(deviceConfiguration.schemaVersion) + " aus Speicherplatz " +
+             String(configurationActiveSlot == 0 ? "A" : "B") + " geladen");
+    return;
+  }
+
+  if (legacyConfigurationExists())
+  {
+    ConfigRecordV1 migrated = {};
+    loadLegacyConfiguration(migrated);
+    if (commitConfiguration(migrated))
+      debugLog("Bestehende Einstellungen in den atomaren Konfigurationsspeicher migriert");
+    else
+      debugLog("Migration fehlgeschlagen; bestehende Einzeleinstellungen bleiben aktiv");
+  }
+}
+
+String configuredString(const char *storedValue, const char *legacyKey, const String &fallback = "")
+{
+  return configurationLoaded ? String(storedValue) : preferenceString(legacyKey, fallback);
+}
+
+uint32_t remainingUntil(uint32_t deadlineMs)
+{
+  int32_t remaining = static_cast<int32_t>(deadlineMs - millis());
+  return remaining > 0 ? static_cast<uint32_t>(remaining) : 0;
+}
+
+const char *cycleErrorCode(CycleError error)
+{
+  switch (error)
+  {
+  case CycleError::SensorNotFound:
+    return "sensor_not_found";
+  case CycleError::SensorNoValidSamples:
+    return "sensor_no_valid_samples";
+  case CycleError::SensorReadFailed:
+    return "sensor_read_failed";
+  case CycleError::BatteryReadFailed:
+    return "battery_read_failed";
+  case CycleError::WifiSsidNotFound:
+    return "wifi_ssid_not_found";
+  case CycleError::WifiAuthFailed:
+    return "wifi_auth_failed";
+  case CycleError::WifiTimeout:
+    return "wifi_timeout";
+  case CycleError::DnsFailed:
+    return "dns_failed";
+  case CycleError::BrokerConnectFailed:
+    return "broker_connect_failed";
+  case CycleError::MqttConnackTimeout:
+    return "mqtt_connack_timeout";
+  case CycleError::MqttAuthFailed:
+    return "mqtt_auth_failed";
+  case CycleError::MqttRejected:
+    return "mqtt_rejected";
+  case CycleError::MqttProtocolError:
+    return "mqtt_protocol_error";
+  case CycleError::MqttWriteFailed:
+    return "mqtt_write_failed";
+  case CycleError::MqttPubackTimeout:
+    return "mqtt_puback_timeout";
+  case CycleError::WakeBudgetExhausted:
+    return "wake_budget_exhausted";
+  default:
+    return "none";
+  }
+}
+
+void initializeReliabilityCounters()
+{
+  if (reliabilityCounters.magic == RELIABILITY_RTC_MAGIC && reliabilityCounters.version == 1)
+    return;
+
+  memset(&reliabilityCounters, 0, sizeof(reliabilityCounters));
+  reliabilityCounters.magic = RELIABILITY_RTC_MAGIC;
+  reliabilityCounters.version = 1;
+  reliabilityCounters.lastError = CycleError::None;
+
+  if (!preferences.isKey(RELIABILITY_CHECKPOINT_KEY) ||
+      preferences.getBytesLength(RELIABILITY_CHECKPOINT_KEY) != sizeof(ReliabilityCheckpointV1))
+    return;
+
+  ReliabilityCheckpointV1 checkpoint = {};
+  if (preferences.getBytes(RELIABILITY_CHECKPOINT_KEY, &checkpoint, sizeof(checkpoint)) != sizeof(checkpoint) ||
+      checkpoint.magic != RELIABILITY_CHECKPOINT_MAGIC ||
+      checkpoint.version != RELIABILITY_CHECKPOINT_VERSION ||
+      checkpoint.recordSize != sizeof(ReliabilityCheckpointV1) ||
+      checkpoint.counters.magic != RELIABILITY_RTC_MAGIC ||
+      checkpoint.counters.version != 1 ||
+      static_cast<uint8_t>(checkpoint.counters.lastError) > static_cast<uint8_t>(CycleError::WakeBudgetExhausted) ||
+      checkpoint.crc32 != reliabilityCheckpointCrc32(checkpoint))
+  {
+    debugLog("Gespeicherter Diagnose-Checkpoint ist ungueltig und wird ignoriert");
+    return;
+  }
+
+  reliabilityCounters = checkpoint.counters;
+  debugLog("Diagnose-Checkpoint aus Flash geladen");
+}
+
+bool writeReliabilityCheckpoint()
+{
+  ReliabilityCheckpointV1 checkpoint = {};
+  checkpoint.magic = RELIABILITY_CHECKPOINT_MAGIC;
+  checkpoint.version = RELIABILITY_CHECKPOINT_VERSION;
+  checkpoint.recordSize = sizeof(ReliabilityCheckpointV1);
+  checkpoint.counters = reliabilityCounters;
+  checkpoint.crc32 = reliabilityCheckpointCrc32(checkpoint);
+
+  if (preferences.putBytes(RELIABILITY_CHECKPOINT_KEY, &checkpoint, sizeof(checkpoint)) != sizeof(checkpoint))
+    return false;
+
+  ReliabilityCheckpointV1 verified = {};
+  if (preferences.getBytes(RELIABILITY_CHECKPOINT_KEY, &verified, sizeof(verified)) != sizeof(verified))
+    return false;
+  return verified.crc32 == reliabilityCheckpointCrc32(verified) &&
+         memcmp(&verified.counters, &reliabilityCounters, sizeof(reliabilityCounters)) == 0;
+}
+
+void incrementCounter(uint32_t &counter)
+{
+  if (counter < UINT32_MAX)
+    counter++;
+}
+
+void recordLowPowerCycleResult(bool success, CycleError error, uint32_t awakeMs)
+{
+  uint32_t previousCompletedCycles = reliabilityCounters.successfulCycles + reliabilityCounters.failedCycles;
+  uint32_t previousConsecutiveFailures = reliabilityCounters.consecutiveFailures;
+  CycleError previousError = reliabilityCounters.lastError;
+  bool checkpointRequired = false;
+
+  reliabilityCounters.lastAwakeMs = awakeMs;
+  reliabilityCounters.lastError = success ? CycleError::None : error;
+  if (success)
+  {
+    incrementCounter(reliabilityCounters.successfulCycles);
+    reliabilityCounters.consecutiveFailures = 0;
+    checkpointRequired = previousCompletedCycles == 0 || previousConsecutiveFailures > 0 ||
+                         reliabilityCounters.successfulCycles % RELIABILITY_SUCCESS_CHECKPOINT_INTERVAL == 0;
+  }
+  else
+  {
+    incrementCounter(reliabilityCounters.failedCycles);
+    incrementCounter(reliabilityCounters.consecutiveFailures);
+    switch (error)
+    {
+    case CycleError::WifiSsidNotFound:
+    case CycleError::WifiAuthFailed:
+    case CycleError::WifiTimeout:
+      incrementCounter(reliabilityCounters.wifiFailures);
+      break;
+    case CycleError::DnsFailed:
+      incrementCounter(reliabilityCounters.dnsFailures);
+      break;
+    case CycleError::BrokerConnectFailed:
+      incrementCounter(reliabilityCounters.brokerFailures);
+      break;
+    case CycleError::MqttPubackTimeout:
+      incrementCounter(reliabilityCounters.pubackFailures);
+      incrementCounter(reliabilityCounters.mqttFailures);
+      break;
+    case CycleError::WakeBudgetExhausted:
+      incrementCounter(reliabilityCounters.wakeBudgetFailures);
+      break;
+    case CycleError::MqttConnackTimeout:
+    case CycleError::MqttAuthFailed:
+    case CycleError::MqttRejected:
+    case CycleError::MqttProtocolError:
+    case CycleError::MqttWriteFailed:
+      incrementCounter(reliabilityCounters.mqttFailures);
+      break;
+    default:
+      break;
+    }
+    checkpointRequired = previousConsecutiveFailures == 0 || previousError != error ||
+                         reliabilityCounters.consecutiveFailures % RELIABILITY_FAILURE_CHECKPOINT_INTERVAL == 0;
+  }
+
+  if (checkpointRequired && !writeReliabilityCheckpoint())
+    debugLog("Diagnose-Checkpoint konnte nicht sicher gespeichert werden");
+}
+
+bool mqttErrorIsRetryable(CycleError error)
+{
+  return error == CycleError::BrokerConnectFailed || error == CycleError::MqttConnackTimeout ||
+         error == CycleError::MqttWriteFailed || error == CycleError::MqttPubackTimeout;
+}
+
 String jsonEscape(const String &value)
 {
   String escaped;
@@ -624,6 +1131,91 @@ bool mqttClientIdIsValid(const String &value)
   return true;
 }
 
+String buildDeviceHardwareId()
+{
+  String id = "esp32ss_" + fullChipId();
+  id.toLowerCase();
+  return id;
+}
+
+String buildMqttBrokerClientId()
+{
+  String id = "esp32ss-" + fullChipId();
+  id.toLowerCase();
+  return id;
+}
+
+void loadStableIntegrationIdentity(const String &legacyClientId)
+{
+  deviceHardwareId = buildDeviceHardwareId();
+  mqttBrokerClientId = buildMqttBrokerClientId();
+
+  String storedIntegrationId = preferences.getString(INTEGRATION_ID_KEY, "");
+  storedIntegrationId.trim();
+  if (!mqttClientIdIsValid(storedIntegrationId))
+  {
+    String migrationCandidate = legacyClientId;
+    migrationCandidate.trim();
+    if (setupComplete && mqttClientIdIsValid(migrationCandidate))
+    {
+      storedIntegrationId = migrationCandidate;
+      debugLog("Home-Assistant-ID aus bestehender Installation übernommen: " + storedIntegrationId);
+    }
+    else
+    {
+      storedIntegrationId = deviceHardwareId;
+      debugLog("Neue hardwarebasierte Home-Assistant-ID angelegt: " + storedIntegrationId);
+    }
+    preferences.putString(INTEGRATION_ID_KEY, storedIntegrationId);
+    preferences.putBool(HA_DISCOVERY_DIRTY_KEY, true);
+  }
+
+  homeAssistantIntegrationId = storedIntegrationId;
+}
+
+void initializeHomeAssistantDiscoverySchedule(esp_sleep_wakeup_cause_t wakeupCause)
+{
+  if (wakeupCause != ESP_SLEEP_WAKEUP_TIMER || haDiscoveryRtcMagic != HA_DISCOVERY_RTC_MAGIC)
+  {
+    haDiscoveryRtcMagic = HA_DISCOVERY_RTC_MAGIC;
+    haDiscoveryElapsedSeconds = HA_DISCOVERY_REFRESH_SECONDS;
+  }
+}
+
+void initializeMqttContractState(esp_sleep_wakeup_cause_t wakeupCause)
+{
+  if (wakeupCause != ESP_SLEEP_WAKEUP_TIMER)
+  {
+    measurementSequence = 0;
+    mqttMetaPowerOnPending = true;
+  }
+}
+
+void advanceMeasurementSequence()
+{
+  measurementSequence++;
+  if (measurementSequence == 0)
+    measurementSequence = 1;
+}
+
+void addHomeAssistantDiscoverySleepTime(uint32_t intervalSec)
+{
+  if (haDiscoveryElapsedSeconds >= HA_DISCOVERY_REFRESH_SECONDS)
+    return;
+  uint32_t remaining = HA_DISCOVERY_REFRESH_SECONDS - haDiscoveryElapsedSeconds;
+  haDiscoveryElapsedSeconds += min(intervalSec, remaining);
+}
+
+void markHomeAssistantDiscoveryDirty()
+{
+  preferences.putBool(HA_DISCOVERY_DIRTY_KEY, true);
+}
+
+void markMqttMetaDirty()
+{
+  preferences.putBool(MQTT_META_DIRTY_KEY, true);
+}
+
 bool mqttTopicIsValid(const String &value)
 {
   return value.length() > 0 && value.length() <= 128 && value.indexOf('#') < 0 && value.indexOf('+') < 0;
@@ -631,21 +1223,36 @@ bool mqttTopicIsValid(const String &value)
 
 String requestPassword()
 {
+  if (server.hasHeader(AUTHORIZATION_HEADER))
+  {
+    String authorization = server.header(AUTHORIZATION_HEADER);
+    if (authorization.startsWith("Bearer "))
+      return authorization.substring(7);
+  }
   if (server.hasArg("adminPassword"))
     return server.arg("adminPassword");
-  if (server.hasArg("token"))
-    return server.arg("token");
   return "";
+}
+
+bool constantTimePasswordEquals(const String &provided, const String &expected)
+{
+  size_t maximumLength = max(provided.length(), expected.length());
+  size_t difference = provided.length() ^ expected.length();
+  for (size_t index = 0; index < maximumLength; index++)
+  {
+    uint8_t providedByte = index < provided.length() ? static_cast<uint8_t>(provided[index]) : 0;
+    uint8_t expectedByte = index < expected.length() ? static_cast<uint8_t>(expected[index]) : 0;
+    difference |= providedByte ^ expectedByte;
+  }
+  return difference == 0;
 }
 
 bool adminPasswordMatches()
 {
+  if (!setupComplete || adminPassword.length() == 0)
+    return false;
   String provided = requestPassword();
-  if (setupComplete && adminPassword.length() > 0)
-  {
-    return provided == adminPassword;
-  }
-  return provided == OTA_PASSWORD;
+  return provided.length() <= 64 && constantTimePasswordEquals(provided, adminPassword);
 }
 
 bool requireAdminPassword()
@@ -658,12 +1265,7 @@ bool requireAdminPassword()
 
 bool hasExistingConfiguration()
 {
-  return preferences.isKey("setupDone") ||
-         preferences.isKey("ssid") ||
-         preferences.isKey("adminPass") ||
-         preferences.isKey("mdnsName") ||
-         preferences.isKey("deviceName") ||
-         preferences.isKey("sensorType");
+  return configurationLoaded || legacyConfigurationExists();
 }
 
 bool shouldEnterFactorySleep()
@@ -704,33 +1306,46 @@ void handleAuthCheck()
 
 String defaultMqttTopic()
 {
-  String suffix = hostName.length() > 0 ? hostName : "sht45";
-  return String(DEFAULT_MQTT_TOPIC_PREFIX) + "/" + suffix;
+  String hardwareId = deviceHardwareId.length() > 0 ? deviceHardwareId : buildDeviceHardwareId();
+  return String(DEFAULT_MQTT_TOPIC_ROOT) + "/" + hardwareId;
 }
 
 RuntimeSettings loadRuntimeSettings()
 {
   RuntimeSettings settings;
-  settings.mqttHost = preferenceString("mqttHost");
-  settings.mqttPort = static_cast<uint16_t>(preferences.getUInt("mqttPort", DEFAULT_MQTT_PORT));
-  settings.mqttUser = preferenceString("mqttUser");
-  settings.mqttPassword = preferenceString("mqttPass");
-  settings.mqttTopic = preferenceString("mqttTopic", defaultMqttTopic());
-  settings.mqttClientId = preferenceString("mqttClient", hostName);
-  settings.mqttRetain = preferences.getBool("mqttRetain", true);
-  settings.haDiscovery = preferences.getBool("haDisc", true);
-  settings.intervalSec = preferences.getULong("intervalSec", DEFAULT_MEASUREMENT_INTERVAL_SEC);
-  settings.lowPowerEnabled = preferences.getBool("lowPower", false);
-  settings.batteryCapacityMah =
-      preferenceFloat("batCapMah", DEFAULT_BATTERY_CAPACITY_MAH, MIN_BATTERY_CAPACITY_MAH, MAX_BATTERY_CAPACITY_MAH);
-  settings.batteryUsablePercent =
-      preferenceFloat("batUsePct", DEFAULT_BATTERY_USABLE_PERCENT, MIN_BATTERY_USABLE_PERCENT, MAX_BATTERY_USABLE_PERCENT);
-  settings.estimatedActiveCurrentMa =
-      preferenceFloat("actCurMa", DEFAULT_EST_ACTIVE_CURRENT_MA, MIN_EST_ACTIVE_CURRENT_MA, MAX_EST_ACTIVE_CURRENT_MA);
-  settings.estimatedActiveSeconds =
-      preferenceFloat("actSec", DEFAULT_EST_ACTIVE_SECONDS, MIN_EST_ACTIVE_SECONDS, MAX_EST_ACTIVE_SECONDS);
-  settings.estimatedSleepCurrentMa =
-      preferenceFloat("slpCurMa", DEFAULT_EST_SLEEP_CURRENT_MA, MIN_EST_SLEEP_CURRENT_MA, MAX_EST_SLEEP_CURRENT_MA);
+  settings.mqttHost = configuredString(deviceConfiguration.mqttHost, "mqttHost");
+  settings.mqttPort = configurationLoaded ? deviceConfiguration.mqttPort
+                                           : static_cast<uint16_t>(preferences.getUInt("mqttPort", DEFAULT_MQTT_PORT));
+  settings.mqttUser = configuredString(deviceConfiguration.mqttUser, "mqttUser");
+  settings.mqttPassword = configuredString(deviceConfiguration.mqttPassword, "mqttPass");
+  settings.mqttTopic = configuredString(deviceConfiguration.mqttTopic, "mqttTopic", defaultMqttTopic());
+  settings.mqttClientId = mqttBrokerClientId.length() > 0 ? mqttBrokerClientId : buildMqttBrokerClientId();
+  settings.mqttRetain = configurationLoaded ? deviceConfiguration.mqttRetain : preferences.getBool("mqttRetain", false);
+  settings.haDiscovery = configurationLoaded ? deviceConfiguration.haDiscovery : preferences.getBool("haDisc", true);
+  settings.intervalSec = configurationLoaded ? deviceConfiguration.intervalSec
+                                              : preferences.getULong("intervalSec", DEFAULT_MEASUREMENT_INTERVAL_SEC);
+  settings.lowPowerEnabled = configurationLoaded ? deviceConfiguration.lowPowerEnabled
+                                                  : preferences.getBool("lowPower", false);
+  settings.batteryCapacityMah = configurationLoaded
+                                    ? deviceConfiguration.batteryCapacityMah
+                                    : preferenceFloat("batCapMah", DEFAULT_BATTERY_CAPACITY_MAH,
+                                                      MIN_BATTERY_CAPACITY_MAH, MAX_BATTERY_CAPACITY_MAH);
+  settings.batteryUsablePercent = configurationLoaded
+                                      ? deviceConfiguration.batteryUsablePercent
+                                      : preferenceFloat("batUsePct", DEFAULT_BATTERY_USABLE_PERCENT,
+                                                        MIN_BATTERY_USABLE_PERCENT, MAX_BATTERY_USABLE_PERCENT);
+  settings.estimatedActiveCurrentMa = configurationLoaded
+                                          ? deviceConfiguration.estimatedActiveCurrentMa
+                                          : preferenceFloat("actCurMa", DEFAULT_EST_ACTIVE_CURRENT_MA,
+                                                            MIN_EST_ACTIVE_CURRENT_MA, MAX_EST_ACTIVE_CURRENT_MA);
+  settings.estimatedActiveSeconds = configurationLoaded
+                                        ? deviceConfiguration.estimatedActiveSeconds
+                                        : preferenceFloat("actSec", DEFAULT_EST_ACTIVE_SECONDS,
+                                                          MIN_EST_ACTIVE_SECONDS, MAX_EST_ACTIVE_SECONDS);
+  settings.estimatedSleepCurrentMa = configurationLoaded
+                                         ? deviceConfiguration.estimatedSleepCurrentMa
+                                         : preferenceFloat("slpCurMa", DEFAULT_EST_SLEEP_CURRENT_MA,
+                                                           MIN_EST_SLEEP_CURRENT_MA, MAX_EST_SLEEP_CURRENT_MA);
 
   settings.mqttHost.trim();
   settings.mqttTopic.trim();
@@ -738,8 +1353,23 @@ RuntimeSettings loadRuntimeSettings()
   if (!mqttTopicIsValid(settings.mqttTopic))
     settings.mqttTopic = defaultMqttTopic();
   if (!mqttClientIdIsValid(settings.mqttClientId))
-    settings.mqttClientId = hostName;
+    settings.mqttClientId = buildMqttBrokerClientId();
   settings.intervalSec = static_cast<uint32_t>(clampFloat(settings.intervalSec, MIN_MEASUREMENT_INTERVAL_SEC, MAX_MEASUREMENT_INTERVAL_SEC));
+  if (!isfinite(settings.batteryCapacityMah))
+    settings.batteryCapacityMah = DEFAULT_BATTERY_CAPACITY_MAH;
+  if (!isfinite(settings.batteryUsablePercent))
+    settings.batteryUsablePercent = DEFAULT_BATTERY_USABLE_PERCENT;
+  if (!isfinite(settings.estimatedActiveCurrentMa))
+    settings.estimatedActiveCurrentMa = DEFAULT_EST_ACTIVE_CURRENT_MA;
+  if (!isfinite(settings.estimatedActiveSeconds))
+    settings.estimatedActiveSeconds = DEFAULT_EST_ACTIVE_SECONDS;
+  if (!isfinite(settings.estimatedSleepCurrentMa))
+    settings.estimatedSleepCurrentMa = DEFAULT_EST_SLEEP_CURRENT_MA;
+  settings.batteryCapacityMah = clampFloat(settings.batteryCapacityMah, MIN_BATTERY_CAPACITY_MAH, MAX_BATTERY_CAPACITY_MAH);
+  settings.batteryUsablePercent = clampFloat(settings.batteryUsablePercent, MIN_BATTERY_USABLE_PERCENT, MAX_BATTERY_USABLE_PERCENT);
+  settings.estimatedActiveCurrentMa = clampFloat(settings.estimatedActiveCurrentMa, MIN_EST_ACTIVE_CURRENT_MA, MAX_EST_ACTIVE_CURRENT_MA);
+  settings.estimatedActiveSeconds = clampFloat(settings.estimatedActiveSeconds, MIN_EST_ACTIVE_SECONDS, MAX_EST_ACTIVE_SECONDS);
+  settings.estimatedSleepCurrentMa = clampFloat(settings.estimatedSleepCurrentMa, MIN_EST_SLEEP_CURRENT_MA, MAX_EST_SLEEP_CURRENT_MA);
   if (settings.mqttPort == 0)
     settings.mqttPort = DEFAULT_MQTT_PORT;
   return settings;
@@ -892,18 +1522,34 @@ String batteryState()
   return "normal";
 }
 
+String batteryStateCode()
+{
+  if (isnan(batteryVoltage))
+    return "unknown";
+  if (batteryVoltage < 3.45f)
+    return "critical";
+  if (!isnan(batteryPercent) && batteryPercent < 20.0f)
+    return "low";
+  if (!isnan(batteryPercent) && batteryPercent >= 95.0f)
+    return "full";
+  return "good";
+}
+
 void loadBatteryCalibration()
 {
-  float factor = preferences.isKey("batCal") ? preferences.getFloat("batCal", 1.0f) : 1.0f;
+  float factor = configurationLoaded ? deviceConfiguration.batteryCalibrationFactor
+                                     : (preferences.isKey("batCal") ? preferences.getFloat("batCal", 1.0f) : 1.0f);
   if (isnan(factor) || isinf(factor) || factor < MIN_BATTERY_CAL_FACTOR || factor > MAX_BATTERY_CAL_FACTOR)
   {
     factor = 1.0f;
   }
   batteryCalibrationFactor = factor;
 
-  float fullVoltage = preferences.isKey("batFullV")
-                          ? preferences.getFloat("batFullV", DEFAULT_BATTERY_FULL_VOLTAGE)
-                          : DEFAULT_BATTERY_FULL_VOLTAGE;
+  float fullVoltage = configurationLoaded
+                          ? deviceConfiguration.batteryFullVoltage
+                          : (preferences.isKey("batFullV")
+                                 ? preferences.getFloat("batFullV", DEFAULT_BATTERY_FULL_VOLTAGE)
+                                 : DEFAULT_BATTERY_FULL_VOLTAGE);
   if (isnan(fullVoltage) || isinf(fullVoltage) || fullVoltage < MIN_BATTERY_FULL_VOLTAGE ||
       fullVoltage > MAX_BATTERY_FULL_VOLTAGE)
   {
@@ -914,9 +1560,10 @@ void loadBatteryCalibration()
 
 void loadDeviceIdentity(const String &suffix)
 {
-  setupComplete = preferences.getBool("setupDone", false);
+  setupComplete = configurationLoaded ? deviceConfiguration.setupDone : preferences.getBool("setupDone", false);
+  String legacyMqttClientId = preferenceString("mqttClient");
   String defaultDisplayName = sensorType == "lm75" ? "LM75 Station" : "SHT45 Station";
-  deviceDisplayName = preferenceString("deviceName", defaultDisplayName);
+  deviceDisplayName = configuredString(deviceConfiguration.deviceName, "deviceName", defaultDisplayName);
   deviceDisplayName.trim();
   if (deviceDisplayName.length() == 0)
     deviceDisplayName = defaultDisplayName;
@@ -925,23 +1572,29 @@ void loadDeviceIdentity(const String &suffix)
 
   String fallbackLocalName = String(sensorType == "lm75" ? "lm75-" : "sht45-") + suffix;
   fallbackLocalName.toLowerCase();
-  String storedLocalName = preferenceString("mdnsName", fallbackLocalName);
+  String storedLocalName = configuredString(deviceConfiguration.mdnsName, "mdnsName", fallbackLocalName);
   String legacyLocalName = String(sensorType == "lm75" ? "lm75-" : "sht45-") + legacyChipSuffix();
   legacyLocalName.toLowerCase();
   if (setupComplete && storedLocalName == legacyLocalName && storedLocalName != fallbackLocalName)
   {
     String oldLocalName = storedLocalName;
     storedLocalName = fallbackLocalName;
-    preferences.putString("mdnsName", storedLocalName);
-
-    if (preferenceString("mqttClient") == oldLocalName)
+    if (configurationLoaded)
     {
-      preferences.putString("mqttClient", storedLocalName);
+      ConfigRecordV1 updated = deviceConfiguration;
+      copyConfigurationString(updated.mdnsName, storedLocalName);
+      String oldTopic = String(LEGACY_MQTT_TOPIC_PREFIX) + "/" + oldLocalName;
+      if (String(updated.mqttTopic) == oldTopic)
+        copyConfigurationString(updated.mqttTopic, String(LEGACY_MQTT_TOPIC_PREFIX) + "/" + storedLocalName);
+      commitConfiguration(updated);
     }
-    String oldTopic = String(DEFAULT_MQTT_TOPIC_PREFIX) + "/" + oldLocalName;
-    if (preferenceString("mqttTopic") == oldTopic)
+    else
     {
-      preferences.putString("mqttTopic", String(DEFAULT_MQTT_TOPIC_PREFIX) + "/" + storedLocalName);
+      preferences.putString("mdnsName", storedLocalName);
+
+      String oldTopic = String(LEGACY_MQTT_TOPIC_PREFIX) + "/" + oldLocalName;
+      if (preferenceString("mqttTopic") == oldTopic)
+        preferences.putString("mqttTopic", String(LEGACY_MQTT_TOPIC_PREFIX) + "/" + storedLocalName);
     }
     debugLog("Automatischen Alt-Namen migriert: " + oldLocalName + " -> " + storedLocalName);
   }
@@ -950,7 +1603,9 @@ void loadDeviceIdentity(const String &suffix)
     mdnsHostName = fallbackLocalName;
   hostName = mdnsHostName;
 
-  adminPassword = preferenceString("adminPass");
+  loadStableIntegrationIdentity(legacyMqttClientId);
+
+  adminPassword = configuredString(deviceConfiguration.adminPassword, "adminPass");
 }
 
 bool parseI2cAddress(String value, uint8_t &address)
@@ -988,26 +1643,31 @@ bool parseI2cAddress(String value, uint8_t &address)
 
 void loadHardwareSettings()
 {
-  sensorType = preferenceString("sensorType", "sht45");
+  sensorType = configuredString(deviceConfiguration.sensorType, "sensorType", "sht45");
   sensorType.toLowerCase();
   if (sensorType != "sht45" && sensorType != "lm75")
     sensorType = "sht45";
 
-  uint32_t storedAddress = preferences.getUInt("sensorAddr", defaultSensorAddress(sensorType));
+  uint32_t storedAddress = configurationLoaded ? deviceConfiguration.sensorAddress
+                                                : preferences.getUInt("sensorAddr", defaultSensorAddress(sensorType));
   if (storedAddress < 0x08 || storedAddress > 0x77)
     storedAddress = defaultSensorAddress(sensorType);
   sensorI2cAddress = static_cast<uint8_t>(storedAddress);
 
-  wifiTxPowerValue = preferences.getInt("wifiPower", WIFI_POWER_19_5dBm);
+  wifiTxPowerValue = configurationLoaded ? deviceConfiguration.wifiTxPower
+                                         : preferences.getInt("wifiPower", WIFI_POWER_19_5dBm);
   if (!wifiTxPowerIsValid(wifiTxPowerValue))
     wifiTxPowerValue = WIFI_POWER_19_5dBm;
 
-  idleSleepMinutes = preferences.getUInt("idleSleepMin", DEFAULT_IDLE_SLEEP_MINUTES);
+  idleSleepMinutes = configurationLoaded ? deviceConfiguration.idleSleepMinutes
+                                          : preferences.getUInt("idleSleepMin", DEFAULT_IDLE_SLEEP_MINUTES);
   if (idleSleepMinutes > MAX_IDLE_SLEEP_MINUTES)
     idleSleepMinutes = DEFAULT_IDLE_SLEEP_MINUTES;
 
-  statusLedEnabled = preferences.getBool("statusLed", true);
-  statusLedDurationSeconds = preferences.getUInt("ledDuration", DEFAULT_STATUS_LED_DURATION_SECONDS);
+  statusLedEnabled = configurationLoaded ? deviceConfiguration.statusLedEnabled : preferences.getBool("statusLed", true);
+  statusLedDurationSeconds = configurationLoaded
+                                 ? deviceConfiguration.statusLedDurationSeconds
+                                 : preferences.getUInt("ledDuration", DEFAULT_STATUS_LED_DURATION_SECONDS);
   if (statusLedDurationSeconds < 1 || statusLedDurationSeconds > MAX_STATUS_LED_DURATION_SECONDS)
   {
     statusLedDurationSeconds = DEFAULT_STATUS_LED_DURATION_SECONDS;
@@ -1448,21 +2108,36 @@ void failWifiCredentialTest(const String &message)
 void commitWifiCredentialTest()
 {
   wifiRadioRecoveryNeeded = false;
+  ConfigRecordV1 updated = deviceConfiguration;
   if (wifiCredentialTestPurpose == WifiCredentialTestPurpose::Setup)
   {
-    preferences.putString("ssid", pendingWifiSsid);
-    preferences.putString("password", pendingWifiPassword);
-    preferences.putString("deviceName", pendingDeviceName);
-    preferences.putString("mdnsName", pendingLocalName);
-    preferences.putString("adminPass", pendingAdminPassword);
-    preferences.putString("sensorType", pendingSensorType);
-    preferences.putUInt("sensorAddr", pendingSensorAddress);
-    preferences.putBool("setupDone", true);
+    copyConfigurationString(updated.ssid, pendingWifiSsid);
+    copyConfigurationString(updated.wifiPassword, pendingWifiPassword);
+    copyConfigurationString(updated.deviceName, pendingDeviceName);
+    copyConfigurationString(updated.mdnsName, pendingLocalName);
+    copyConfigurationString(updated.adminPassword, pendingAdminPassword);
+    copyConfigurationString(updated.sensorType, pendingSensorType);
+    updated.sensorAddress = pendingSensorAddress;
+    updated.setupDone = 1;
+    if (String(updated.mqttTopic).length() == 0)
+      copyConfigurationString(updated.mqttTopic, defaultMqttTopic());
+  }
+  else
+  {
+    copyConfigurationString(updated.ssid, pendingWifiSsid);
+    copyConfigurationString(updated.wifiPassword, pendingWifiPassword);
+  }
 
-    if (preferenceString("mqttTopic").length() == 0)
-      preferences.putString("mqttTopic", String(DEFAULT_MQTT_TOPIC_PREFIX) + "/" + pendingLocalName);
-    if (preferenceString("mqttClient").length() == 0)
-      preferences.putString("mqttClient", pendingLocalName);
+  if (!commitConfiguration(updated))
+  {
+    failWifiCredentialTest("WLAN wurde geprueft, aber die Konfiguration konnte nicht sicher gespeichert werden.");
+    return;
+  }
+
+  if (wifiCredentialTestPurpose == WifiCredentialTestPurpose::Setup)
+  {
+    markHomeAssistantDiscoveryDirty();
+    markMqttMetaDirty();
 
     savedSsid = pendingWifiSsid;
     savedPassword = pendingWifiPassword;
@@ -1478,8 +2153,6 @@ void commitWifiCredentialTest()
   }
   else
   {
-    preferences.putString("ssid", pendingWifiSsid);
-    preferences.putString("password", pendingWifiPassword);
     savedSsid = pendingWifiSsid;
     savedPassword = pendingWifiPassword;
   }
@@ -1648,13 +2321,38 @@ bool mqttWriteString(WiFiClient &client, const String &value)
   return client.write(reinterpret_cast<const uint8_t *>(value.c_str()), length) == length;
 }
 
-bool mqttConnect(WiFiClient &client, const RuntimeSettings &settings)
+bool mqttConnect(WiFiClient &client, const RuntimeSettings &settings, MqttOperationContext &context)
 {
-  if (!client.connect(settings.mqttHost.c_str(), settings.mqttPort, MQTT_CONNECT_TIMEOUT_MS))
+  IPAddress brokerAddress;
+  if (!brokerAddress.fromString(settings.mqttHost))
   {
+    if (remainingUntil(context.deadlineMs) < MQTT_DNS_RESERVE_MS)
+    {
+      context.error = CycleError::WakeBudgetExhausted;
+      return false;
+    }
+    if (!WiFi.hostByName(settings.mqttHost.c_str(), brokerAddress))
+    {
+      context.error = CycleError::DnsFailed;
+      return false;
+    }
+  }
+
+  uint32_t remaining = remainingUntil(context.deadlineMs);
+  if (remaining == 0)
+  {
+    context.error = CycleError::WakeBudgetExhausted;
     return false;
   }
-  client.setTimeout(MQTT_CONNECT_TIMEOUT_MS / 1000);
+  uint32_t connectTimeout = min(remaining, MQTT_CONNECT_TIMEOUT_MS);
+  if (!client.connect(brokerAddress, settings.mqttPort, static_cast<int32_t>(connectTimeout)))
+  {
+    context.error = remainingUntil(context.deadlineMs) == 0
+                        ? CycleError::WakeBudgetExhausted
+                        : CycleError::BrokerConnectFailed;
+    return false;
+  }
+  client.setTimeout(max(1UL, (min(remainingUntil(context.deadlineMs), MQTT_CONNECT_TIMEOUT_MS) + 999UL) / 1000UL));
 
   bool hasUser = settings.mqttUser.length() > 0 || settings.mqttPassword.length() > 0;
   bool hasPassword = settings.mqttPassword.length() > 0;
@@ -1683,26 +2381,53 @@ bool mqttConnect(WiFiClient &client, const RuntimeSettings &settings)
   if (hasPassword)
     written &= mqttWriteString(client, settings.mqttPassword);
   if (!written)
+  {
+    context.error = CycleError::MqttWriteFailed;
     return false;
+  }
 
   uint32_t start = millis();
-  while (client.available() < 4 && millis() - start < MQTT_CONNECT_TIMEOUT_MS)
+  uint32_t responseTimeout = min(remainingUntil(context.deadlineMs), MQTT_CONNECT_TIMEOUT_MS);
+  while (client.available() < 4 && millis() - start < responseTimeout && remainingUntil(context.deadlineMs) > 0)
   {
     updateStatusLed();
     delay(10);
   }
 
   if (client.available() < 4)
+  {
+    context.error = remainingUntil(context.deadlineMs) == 0
+                        ? CycleError::WakeBudgetExhausted
+                        : CycleError::MqttConnackTimeout;
     return false;
+  }
   uint8_t response[4];
   size_t readCount = client.readBytes(response, sizeof(response));
-  return readCount == sizeof(response) && response[0] == 0x20 && response[1] == 0x02 && response[3] == 0x00;
+  if (readCount != sizeof(response) || response[0] != 0x20 || response[1] != 0x02)
+  {
+    context.error = CycleError::MqttProtocolError;
+    return false;
+  }
+  if (response[3] == 0x00)
+    return true;
+  context.error = response[3] == 0x04 || response[3] == 0x05
+                      ? CycleError::MqttAuthFailed
+                      : CycleError::MqttRejected;
+  return false;
 }
 
-bool mqttPublish(WiFiClient &client, const String &topic, const String &payload, bool retain)
+bool mqttPublish(WiFiClient &client, MqttOperationContext &context, const String &topic, const String &payload, bool retain)
 {
-  if (!client.connected() || topic.length() == 0)
+  if (remainingUntil(context.deadlineMs) == 0)
+  {
+    context.error = CycleError::WakeBudgetExhausted;
     return false;
+  }
+  if (!client.connected() || topic.length() == 0)
+  {
+    context.error = CycleError::MqttWriteFailed;
+    return false;
+  }
   static uint16_t nextPacketId = 0;
   uint16_t packetId = ++nextPacketId;
   if (packetId == 0)
@@ -1717,19 +2442,24 @@ bool mqttPublish(WiFiClient &client, const String &topic, const String &payload,
   written &= client.write(reinterpret_cast<const uint8_t *>(payload.c_str()), payload.length()) == payload.length();
   if (!written)
   {
-    debugLog("MQTT-Schreibfehler: " + topic);
+    debugLog("MQTT write failed: " + topic);
+    context.error = CycleError::MqttWriteFailed;
     return false;
   }
 
   uint32_t start = millis();
-  while (client.connected() && client.available() < 4 && millis() - start < MQTT_ACK_TIMEOUT_MS)
+  uint32_t ackTimeout = min(remainingUntil(context.deadlineMs), MQTT_ACK_TIMEOUT_MS);
+  while (client.connected() && client.available() < 4 && millis() - start < ackTimeout && remainingUntil(context.deadlineMs) > 0)
   {
     updateStatusLed();
     delay(5);
   }
   if (client.available() < 4)
   {
-    debugLog("MQTT-PUBACK fehlt: " + topic);
+    debugLog("MQTT PUBACK missing: " + topic);
+    context.error = remainingUntil(context.deadlineMs) == 0
+                        ? CycleError::WakeBudgetExhausted
+                        : CycleError::MqttPubackTimeout;
     return false;
   }
 
@@ -1741,7 +2471,10 @@ bool mqttPublish(WiFiClient &client, const String &topic, const String &payload,
       response[2] == static_cast<uint8_t>(packetId >> 8) &&
       response[3] == static_cast<uint8_t>(packetId & 0xFF);
   if (!acknowledged)
+  {
+    context.error = CycleError::MqttProtocolError;
     debugLog("Ungültiges MQTT-PUBACK: " + topic);
+  }
   return acknowledged;
 }
 
@@ -1751,7 +2484,6 @@ void mqttDisconnect(WiFiClient &client)
   {
     mqttWriteByte(client, 0xE0);
     mqttWriteByte(client, 0x00);
-    delay(50);
   }
   client.stop();
 }
@@ -1761,91 +2493,230 @@ String mqttStateTopic(const RuntimeSettings &settings)
   return settings.mqttTopic + "/state";
 }
 
+String mqttMetaTopic(const RuntimeSettings &settings)
+{
+  return settings.mqttTopic + "/meta";
+}
+
 String mqttAvailabilityTopic(const RuntimeSettings &settings)
 {
   return settings.mqttTopic + "/availability";
 }
 
-String deviceJson(const RuntimeSettings &settings)
+String homeAssistantDiscoveryTopic(const String &objectId)
+{
+  return "homeassistant/sensor/" + homeAssistantIntegrationId + "_" + objectId + "/config";
+}
+
+uint32_t homeAssistantExpireAfter(const RuntimeSettings &settings)
+{
+  uint32_t intervalExpiry = settings.intervalSec * static_cast<uint32_t>(3);
+  return intervalExpiry > HA_DISCOVERY_MIN_EXPIRE_SECONDS ? intervalExpiry : HA_DISCOVERY_MIN_EXPIRE_SECONDS;
+}
+
+bool homeAssistantDiagnosticEntity(const String &objectId)
+{
+  return objectId == "battery_voltage" || objectId == "rssi" || objectId == "awake_time";
+}
+
+String deviceJson()
 {
   String json;
-  json.reserve(220);
+  json.reserve(420);
   json += "\"device\":{";
-  json += "\"identifiers\":[\"" + jsonEscape(settings.mqttClientId) + "\"],";
+  json += "\"identifiers\":[" + jsonString(deviceHardwareId);
+  if (homeAssistantIntegrationId != deviceHardwareId)
+    json += "," + jsonString(homeAssistantIntegrationId);
+  json += "],";
   json += "\"name\":" + jsonString(deviceDisplayName) + ",";
   json += "\"manufacturer\":\"Adafruit / Espressif\",";
   json += "\"model\":" + jsonString(String("ESP32 Feather HUZZAH32 + ") + sensorModelName()) + ",";
+  json += "\"serial_number\":" + jsonString(fullChipId()) + ",";
+  json += "\"configuration_url\":" + jsonString("http://" + hostName + ".local") + ",";
   json += "\"sw_version\":" + jsonString(FIRMWARE_VERSION);
   json += "}";
   return json;
 }
 
-bool publishDiscoverySensor(WiFiClient &client, const RuntimeSettings &settings, const String &objectId, const String &name,
+String discoveryOriginJson()
+{
+  String json;
+  json.reserve(180);
+  json += "\"origin\":{";
+  json += "\"name\":\"ESP32 Sensor Station\",";
+  json += "\"sw_version\":" + jsonString(FIRMWARE_VERSION) + ",";
+  json += "\"support_url\":\"https://github.com/hexa1992/esp32-sensor-station\"";
+  json += "}";
+  return json;
+}
+
+bool publishDiscoverySensor(WiFiClient &client, MqttOperationContext &context, const RuntimeSettings &settings,
+                            const String &objectId, const String &name,
                             const String &deviceClass, const String &stateClass, const String &unit,
                             const String &valueTemplate)
 {
-  String uniqueId = settings.mqttClientId + "_" + objectId;
-  String topic = "homeassistant/sensor/" + uniqueId + "/config";
+  String uniqueId = homeAssistantIntegrationId + "_" + objectId;
+  String topic = homeAssistantDiscoveryTopic(objectId);
   String payload;
-  payload.reserve(520);
+  payload.reserve(900);
   payload += "{";
   payload += "\"name\":" + jsonString(name) + ",";
   payload += "\"unique_id\":" + jsonString(uniqueId) + ",";
   payload += "\"state_topic\":" + jsonString(mqttStateTopic(settings)) + ",";
   payload += "\"value_template\":" + jsonString(valueTemplate) + ",";
+  payload += "\"expire_after\":" + String(homeAssistantExpireAfter(settings)) + ",";
   if (deviceClass.length() > 0)
     payload += "\"device_class\":" + jsonString(deviceClass) + ",";
   if (stateClass.length() > 0)
     payload += "\"state_class\":" + jsonString(stateClass) + ",";
   if (unit.length() > 0)
     payload += "\"unit_of_measurement\":" + jsonString(unit) + ",";
-  payload += deviceJson(settings);
+  if (homeAssistantDiagnosticEntity(objectId))
+  {
+    payload += "\"entity_category\":\"diagnostic\",";
+    payload += "\"enabled_by_default\":false,";
+  }
+  payload += deviceJson() + ",";
+  payload += discoveryOriginJson();
   payload += "}";
-  return mqttPublish(client, topic, payload, true);
+  return mqttPublish(client, context, topic, payload, true);
 }
 
-bool publishHomeAssistantDiscovery(WiFiClient &client, const RuntimeSettings &settings)
+bool removeHomeAssistantDiscovery(WiFiClient &client, MqttOperationContext &context)
 {
-  bool ok = true;
-  ok &= publishDiscoverySensor(client, settings, "temperature", "Temperatur", "temperature", "measurement", "°C",
-                               "{{ value_json.temperature_c }}");
+  static const char *objectIds[] = {
+      "temperature", "humidity", "dew_point", "battery_percent", "battery_voltage", "rssi", "awake_time"};
+  for (const char *objectId : objectIds)
+  {
+    if (!mqttPublish(client, context, homeAssistantDiscoveryTopic(objectId), "", true))
+      return false;
+  }
+  return true;
+}
+
+bool publishHomeAssistantDiscovery(WiFiClient &client, MqttOperationContext &context, const RuntimeSettings &settings)
+{
+  if (!publishDiscoverySensor(client, context, settings, "temperature", "Temperatur", "temperature", "measurement", "°C",
+                              "{{ value_json.temperature_c }}"))
+    return false;
   if (sensorSupportsHumidity())
   {
-    ok &= publishDiscoverySensor(client, settings, "humidity", "Luftfeuchte", "humidity", "measurement", "%",
-                                 "{{ value_json.humidity_percent }}");
-    ok &= publishDiscoverySensor(client, settings, "dew_point", "Taupunkt", "temperature", "measurement", "°C",
-                                 "{{ value_json.dew_point_c }}");
+    if (!publishDiscoverySensor(client, context, settings, "humidity", "Luftfeuchte", "humidity", "measurement", "%",
+                                "{{ value_json.humidity_percent }}") ||
+        !publishDiscoverySensor(client, context, settings, "dew_point", "Taupunkt", "temperature", "measurement", "°C",
+                                "{{ value_json.dew_point_c }}"))
+      return false;
   }
   else
   {
-    ok &= mqttPublish(client, String("homeassistant/sensor/") + settings.mqttClientId + "_humidity/config", "", true);
-    ok &= mqttPublish(client, String("homeassistant/sensor/") + settings.mqttClientId + "_dew_point/config", "", true);
+    if (!mqttPublish(client, context, homeAssistantDiscoveryTopic("humidity"), "", true) ||
+        !mqttPublish(client, context, homeAssistantDiscoveryTopic("dew_point"), "", true))
+      return false;
   }
-  ok &= publishDiscoverySensor(client, settings, "battery_percent", "Akku", "battery", "measurement", "%",
-                               "{{ value_json.battery_percent }}");
-  ok &= publishDiscoverySensor(client, settings, "battery_voltage", "Akkuspannung", "voltage", "measurement", "V",
-                               "{{ value_json.battery_voltage }}");
-  ok &= publishDiscoverySensor(client, settings, "rssi", "WLAN Signal", "signal_strength", "measurement", "dBm",
-                               "{{ value_json.rssi }}");
-  ok &= publishDiscoverySensor(client, settings, "awake_time", "Wachzeit", "duration", "measurement", "s",
-                               "{{ value_json.awake_seconds }}");
-  return ok;
+  return publishDiscoverySensor(client, context, settings, "battery_percent", "Akku", "battery", "measurement", "%",
+                                "{{ value_json.battery_percent }}") &&
+         publishDiscoverySensor(client, context, settings, "battery_voltage", "Akkuspannung", "voltage", "measurement", "V",
+                                "{{ value_json.battery_voltage }}") &&
+         publishDiscoverySensor(client, context, settings, "rssi", "WLAN Signal", "signal_strength", "measurement", "dBm",
+                                "{{ value_json.rssi }}") &&
+         publishDiscoverySensor(client, context, settings, "awake_time", "Wachzeit", "duration", "measurement", "s",
+                                "{{ value_json.awake_seconds }}");
+}
+
+bool shouldPublishHomeAssistantDiscovery(bool forceDiscovery)
+{
+  return forceDiscovery ||
+         preferences.getBool(HA_DISCOVERY_DIRTY_KEY, true) ||
+         preferences.getString(HA_DISCOVERY_FIRMWARE_KEY, "") != FIRMWARE_VERSION ||
+         haDiscoveryElapsedSeconds >= HA_DISCOVERY_REFRESH_SECONDS;
+}
+
+void confirmHomeAssistantDiscoveryPublished()
+{
+  preferences.putBool(HA_DISCOVERY_DIRTY_KEY, false);
+  preferences.putString(HA_DISCOVERY_FIRMWARE_KEY, FIRMWARE_VERSION);
+  haDiscoveryElapsedSeconds = 0;
+}
+
+bool sensorReadingOk()
+{
+  if (!sensorAvailable || isnan(temperatureC) || isinf(temperatureC))
+    return false;
+  if (sensorSupportsHumidity() &&
+      (isnan(humidityPercent) || isinf(humidityPercent) || isnan(dewPointC) || isinf(dewPointC)))
+    return false;
+  return true;
+}
+
+String sensorErrorCode()
+{
+  if (sensorReadingOk())
+    return "";
+  if (!sensorAvailable)
+    return "sensor_not_found";
+  if (sensorMessage == "Messreihe ohne gültigen Sensorwert")
+    return "sensor_no_valid_samples";
+  return "sensor_read_failed";
+}
+
+String mqttMetaPayload(const RuntimeSettings &settings)
+{
+  String payload;
+  payload.reserve(520);
+  payload += "{";
+  payload += "\"schema_version\":" + String(MQTT_SCHEMA_VERSION) + ",";
+  payload += "\"hardware_id\":" + jsonString(deviceHardwareId) + ",";
+  payload += "\"integration_id\":" + jsonString(homeAssistantIntegrationId) + ",";
+  payload += "\"mqtt_client_id\":" + jsonString(settings.mqttClientId) + ",";
+  payload += "\"display_name\":" + jsonString(deviceDisplayName) + ",";
+  payload += "\"hostname\":" + jsonString(hostName) + ",";
+  payload += "\"firmware_version\":" + jsonString(FIRMWARE_VERSION) + ",";
+  payload += "\"configuration_schema_version\":" + String(CONFIG_SCHEMA_VERSION) + ",";
+  payload += "\"sensor_model\":" + jsonString(sensorModelName()) + ",";
+  payload += "\"sensor_address\":" + jsonString(sensorAddressHex()) + ",";
+  payload += "\"capabilities\":[\"temperature\"";
+  if (sensorSupportsHumidity())
+    payload += ",\"humidity\",\"dew_point\"";
+  payload += ",\"battery\"],";
+  payload += "\"state_topic\":" + jsonString(mqttStateTopic(settings));
+  payload += "}";
+  return payload;
+}
+
+bool shouldPublishMqttMeta(bool forceMetadata)
+{
+  return forceMetadata ||
+         mqttMetaPowerOnPending ||
+         preferences.getBool(MQTT_META_DIRTY_KEY, true) ||
+         preferences.getString(MQTT_META_FIRMWARE_KEY, "") != FIRMWARE_VERSION;
+}
+
+void confirmMqttMetaPublished()
+{
+  preferences.putBool(MQTT_META_DIRTY_KEY, false);
+  preferences.putString(MQTT_META_FIRMWARE_KEY, FIRMWARE_VERSION);
+  mqttMetaPowerOnPending = false;
 }
 
 String measurementPayload(const RuntimeSettings &settings, uint32_t awakeMs)
 {
   bool connected = WiFi.status() == WL_CONNECTED;
   float rssi = !isnan(averagedRssiDbm) ? averagedRssiDbm : (connected ? static_cast<float>(WiFi.RSSI()) : NAN);
+  bool readingOk = sensorReadingOk();
+  String errorCode = sensorErrorCode();
   String payload;
-  payload.reserve(700);
+  payload.reserve(900);
   payload += "{";
+  payload += "\"schema_version\":" + String(MQTT_SCHEMA_VERSION) + ",";
+  payload += "\"sequence\":" + String(measurementSequence) + ",";
+  payload += "\"hardware_id\":" + jsonString(deviceHardwareId) + ",";
   payload += "\"temperature_c\":" + jsonNumber(temperatureC, 2) + ",";
   payload += "\"temperature_f\":" + jsonNumber((temperatureC * 9.0f / 5.0f) + 32.0f, 2) + ",";
   payload += "\"humidity_percent\":" + jsonNumber(humidityPercent, 2) + ",";
   payload += "\"dew_point_c\":" + jsonNumber(dewPointC, 2) + ",";
   payload += "\"battery_voltage\":" + jsonNumber(batteryVoltage, 3) + ",";
   payload += "\"battery_percent\":" + jsonNumber(batteryPercent, 1) + ",";
-  payload += "\"battery_state\":" + jsonString(batteryState()) + ",";
+  payload += "\"battery_state\":" + jsonString(batteryStateCode()) + ",";
   payload += "\"rssi\":" + jsonNumber(rssi, 1) + ",";
   payload += "\"ip\":" + jsonString(connected ? WiFi.localIP().toString() : "") + ",";
   payload += "\"interval_seconds\":" + String(settings.intervalSec) + ",";
@@ -1857,41 +2728,97 @@ String measurementPayload(const RuntimeSettings &settings, uint32_t awakeMs)
   payload += "\"battery_raw_voltage\":" + jsonNumber(batteryRawVoltage, 3) + ",";
   payload += "\"device\":" + jsonString(hostName) + ",";
   payload += "\"sensor_model\":" + jsonString(sensorModelName()) + ",";
-  payload += "\"sensor_address\":" + jsonString(sensorAddressHex());
+  payload += "\"sensor_address\":" + jsonString(sensorAddressHex()) + ",";
+  uint32_t completedCycles = reliabilityCounters.successfulCycles + reliabilityCounters.failedCycles;
+  payload += "\"last_cycle_result\":" +
+             jsonString(completedCycles == 0 ? "none" :
+                        (reliabilityCounters.lastError == CycleError::None ? "success" : "error")) + ",";
+  payload += "\"last_cycle_error\":" +
+             (reliabilityCounters.lastError == CycleError::None
+                  ? String("null")
+                  : jsonString(cycleErrorCode(reliabilityCounters.lastError))) + ",";
+  payload += "\"successful_cycles\":" + String(reliabilityCounters.successfulCycles) + ",";
+  payload += "\"failed_cycles\":" + String(reliabilityCounters.failedCycles) + ",";
+  payload += "\"consecutive_failures\":" + String(reliabilityCounters.consecutiveFailures) + ",";
+  payload += "\"wifi_failures\":" + String(reliabilityCounters.wifiFailures) + ",";
+  payload += "\"dns_failures\":" + String(reliabilityCounters.dnsFailures) + ",";
+  payload += "\"broker_failures\":" + String(reliabilityCounters.brokerFailures) + ",";
+  payload += "\"mqtt_failures\":" + String(reliabilityCounters.mqttFailures) + ",";
+  payload += "\"puback_failures\":" + String(reliabilityCounters.pubackFailures) + ",";
+  payload += "\"wake_budget_failures\":" + String(reliabilityCounters.wakeBudgetFailures) + ",";
+  payload += "\"last_cycle_awake_ms\":" + String(reliabilityCounters.lastAwakeMs) + ",";
+  payload += "\"wake_budget_ms\":" + String(LOW_POWER_WAKE_BUDGET_MS) + ",";
+  payload += "\"sensor_ok\":" + jsonBool(readingOk) + ",";
+  payload += "\"error_code\":" + (errorCode.length() > 0 ? jsonString(errorCode) : "null");
   payload += "}";
   return payload;
 }
 
-bool publishMeasurements(const RuntimeSettings &settings, uint32_t awakeStartMs = 0)
+bool publishMeasurements(const RuntimeSettings &settings, uint32_t awakeStartMs = 0, bool forceDiscovery = false,
+                         uint32_t deadlineMs = 0, CycleError *resultError = nullptr)
 {
+  if (deadlineMs == 0)
+    deadlineMs = millis() + LOW_POWER_WAKE_BUDGET_MS;
+  MqttOperationContext context = {deadlineMs, CycleError::None};
   WiFiClient client;
-  if (!mqttConnect(client, settings))
-  {
-    debugLog("MQTT-Verbindung fehlgeschlagen");
-    client.stop();
+  auto failOperation = [&]() {
+    mqttDisconnect(client);
+    if (resultError != nullptr)
+      *resultError = context.error;
+    debugLog("MQTT fehlgeschlagen: " + String(cycleErrorCode(context.error)));
     return false;
+  };
+
+  if (!mqttConnect(client, settings, context))
+  {
+    return failOperation();
   }
 
-  bool ok = true;
-  if (settings.haDiscovery)
-  {
-    ok &= publishHomeAssistantDiscovery(client, settings);
-  }
-
-  ok &= mqttPublish(client, settings.mqttTopic + "/temperature", jsonNumber(temperatureC, 2), settings.mqttRetain);
-  if (sensorSupportsHumidity())
-  {
-    ok &= mqttPublish(client, settings.mqttTopic + "/humidity", jsonNumber(humidityPercent, 2), settings.mqttRetain);
-  }
-  ok &= mqttPublish(client, settings.mqttTopic + "/battery_percent", jsonNumber(batteryPercent, 1), settings.mqttRetain);
-  ok &= mqttPublish(client, settings.mqttTopic + "/battery_voltage", jsonNumber(batteryVoltage, 3), settings.mqttRetain);
   uint32_t awakeMs = awakeStartMs > 0 ? millis() - awakeStartMs : 0;
   String payload = measurementPayload(settings, awakeMs);
-  ok &= mqttPublish(client, mqttStateTopic(settings), payload, settings.mqttRetain);
+  if (!mqttPublish(client, context, mqttStateTopic(settings), payload, settings.mqttRetain))
+    return failOperation();
+
+  bool cleanupPending = preferences.getBool(HA_DISCOVERY_CLEANUP_KEY, false);
+  if (!settings.haDiscovery && cleanupPending)
+  {
+    if (!removeHomeAssistantDiscovery(client, context))
+      return failOperation();
+    preferences.putBool(HA_DISCOVERY_CLEANUP_KEY, false);
+    debugLog("Home-Assistant-Discovery wurde vom Broker entfernt");
+  }
+  else if (settings.haDiscovery && shouldPublishHomeAssistantDiscovery(forceDiscovery))
+  {
+    if (!publishHomeAssistantDiscovery(client, context, settings))
+      return failOperation();
+    confirmHomeAssistantDiscoveryPublished();
+    debugLog("Home-Assistant-Discovery wurde aktualisiert");
+  }
+
+  if (shouldPublishMqttMeta(forceDiscovery))
+  {
+    if (!mqttPublish(client, context, mqttMetaTopic(settings), mqttMetaPayload(settings), true))
+      return failOperation();
+    confirmMqttMetaPublished();
+    debugLog("MQTT-Metadaten wurden aktualisiert");
+  }
+
+  if (!mqttPublish(client, context, settings.mqttTopic + "/temperature", jsonNumber(temperatureC, 2), settings.mqttRetain))
+    return failOperation();
+  if (sensorSupportsHumidity())
+  {
+    if (!mqttPublish(client, context, settings.mqttTopic + "/humidity", jsonNumber(humidityPercent, 2), settings.mqttRetain))
+      return failOperation();
+  }
+  if (!mqttPublish(client, context, settings.mqttTopic + "/battery_percent", jsonNumber(batteryPercent, 1), settings.mqttRetain) ||
+      !mqttPublish(client, context, settings.mqttTopic + "/battery_voltage", jsonNumber(batteryVoltage, 3), settings.mqttRetain))
+    return failOperation();
+
   mqttDisconnect(client);
-  debugLog(ok ? "MQTT-Übertragung vom Broker bestätigt"
-              : "MQTT-Übertragung nicht vollständig vom Broker bestätigt");
-  return ok;
+  if (resultError != nullptr)
+    *resultError = CycleError::None;
+  debugLog("MQTT-Übertragung vom Broker bestätigt");
+  return true;
 }
 
 bool ensureStationConnectedBlocking(uint32_t timeoutMs)
@@ -1917,10 +2844,13 @@ bool ensureStationConnectedBlocking(uint32_t timeoutMs)
   return WiFi.status() == WL_CONNECTED;
 }
 
-bool connectStationForLowPower(uint32_t timeoutMs)
+bool connectStationForLowPower(uint32_t deadlineMs, CycleError &error)
 {
   if (savedSsid.length() == 0)
+  {
+    error = CycleError::WifiTimeout;
     return false;
+  }
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -1931,18 +2861,60 @@ bool connectStationForLowPower(uint32_t timeoutMs)
   WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
 
   uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs)
+  uint32_t timeoutMs = min(remainingUntil(deadlineMs), LOW_POWER_WIFI_TIMEOUT_MS);
+  while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs && remainingUntil(deadlineMs) > 0)
   {
     updateStatusLed();
     delay(150);
+    wl_status_t status = WiFi.status();
+    if (millis() - start > 1800 && (status == WL_NO_SSID_AVAIL || status == WL_CONNECT_FAILED))
+      break;
   }
 
-  return WiFi.status() == WL_CONNECTED;
+  wl_status_t status = WiFi.status();
+  if (status == WL_CONNECTED)
+  {
+    error = CycleError::None;
+    return true;
+  }
+  if (remainingUntil(deadlineMs) == 0)
+    error = CycleError::WakeBudgetExhausted;
+  else if (status == WL_NO_SSID_AVAIL)
+    error = CycleError::WifiSsidNotFound;
+  else if (status == WL_CONNECT_FAILED)
+    error = CycleError::WifiAuthFailed;
+  else
+    error = CycleError::WifiTimeout;
+  return false;
+}
+
+void enterLowPowerStartupSleep()
+{
+  debugLog("Batterie-Betrieb wird für den ersten Messzyklus neu gestartet");
+  stopStatusLed();
+  server.stop();
+  dnsServer.stop();
+  if (mdnsStarted)
+  {
+    MDNS.end();
+    mdnsStarted = false;
+  }
+  // Ein einziger Moduswechsel beendet AP und Station gemeinsam. Die zuvor
+  // verwendeten, direkt aufeinanderfolgenden Teilabschaltungen konnten den
+  // ESP32-WLAN-Treiber noch im Zustand WIFI_STOPPING erneut ansprechen.
+  WiFi.mode(WIFI_OFF);
+  btStop();
+  delay(100);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_timer_wakeup(LOW_POWER_STARTUP_SLEEP_US);
+  Serial.flush();
+  esp_deep_sleep_start();
 }
 
 void enterDeepSleep(uint32_t intervalSec)
 {
   intervalSec = static_cast<uint32_t>(clampFloat(intervalSec, MIN_MEASUREMENT_INTERVAL_SEC, MAX_MEASUREMENT_INTERVAL_SEC));
+  addHomeAssistantDiscoverySleepTime(intervalSec);
   debugLog("Deep-Sleep für " + String(intervalSec) + " Sekunden");
 
   stopStatusLed();
@@ -1994,6 +2966,7 @@ void updateIdleSleep()
 bool performLowPowerCycle()
 {
   uint32_t cycleStartedAt = millis();
+  uint32_t cycleDeadlineMs = cycleStartedAt + LOW_POWER_WAKE_BUDGET_MS;
   measurementLedMode = true;
   stopStatusLed();
   averagedRssiDbm = NAN;
@@ -2017,8 +2990,26 @@ bool performLowPowerCycle()
   delay(MEASUREMENT_SETTLE_MS);
 
   collectAveragedMeasurements();
+  advanceMeasurementSequence();
 
-  bool wifiOk = connectStationForLowPower(WIFI_CONNECT_TIMEOUT_MS);
+  CycleError cycleError = CycleError::None;
+  if (!sensorReadingOk())
+  {
+    String sensorError = sensorErrorCode();
+    if (sensorError == "sensor_not_found")
+      cycleError = CycleError::SensorNotFound;
+    else if (sensorError == "sensor_no_valid_samples")
+      cycleError = CycleError::SensorNoValidSamples;
+    else
+      cycleError = CycleError::SensorReadFailed;
+  }
+  else if (isnan(batteryVoltage) || isinf(batteryVoltage))
+  {
+    cycleError = CycleError::BatteryReadFailed;
+  }
+
+  CycleError communicationError = CycleError::None;
+  bool wifiOk = connectStationForLowPower(cycleDeadlineMs, communicationError);
   bool mqttOk = false;
   if (wifiOk)
   {
@@ -2026,17 +3017,32 @@ bool performLowPowerCycle()
     showStatusLed();
     for (uint8_t attempt = 0; attempt < 2 && !mqttOk; attempt++)
     {
-      mqttOk = publishMeasurements(settings, cycleStartedAt);
-      if (!mqttOk && attempt == 0)
-        delay(250);
+      communicationError = CycleError::None;
+      mqttOk = publishMeasurements(settings, cycleStartedAt, false, cycleDeadlineMs, &communicationError);
+      if (!mqttOk && attempt == 0 && mqttErrorIsRetryable(communicationError) &&
+          remainingUntil(cycleDeadlineMs) >= MQTT_RETRY_MIN_BUDGET_MS)
+      {
+        delay(min(MQTT_RETRY_BACKOFF_MS, remainingUntil(cycleDeadlineMs)));
+        debugLog("MQTT-Wiederholung nach begrenzter Wartezeit");
+      }
+      else if (!mqttOk)
+      {
+        break;
+      }
     }
   }
   else
   {
-    debugLog("WLAN-Verbindung im Messzyklus fehlgeschlagen");
+    debugLog("WLAN im Messzyklus fehlgeschlagen: " + String(cycleErrorCode(communicationError)));
   }
 
-  debugLog(String("Messzyklus: ") + (wifiOk && mqttOk ? "erfolgreich" : "fehlgeschlagen"));
+  if (!wifiOk || !mqttOk)
+    cycleError = communicationError;
+  bool cycleOk = wifiOk && mqttOk && cycleError == CycleError::None;
+  uint32_t awakeMs = millis() - cycleStartedAt;
+  recordLowPowerCycleResult(cycleOk, cycleError, awakeMs);
+  debugLog(String("Messzyklus: ") + (cycleOk ? "erfolgreich" : "fehlgeschlagen (" + String(cycleErrorCode(cycleError)) + ")") +
+           ", Wachzeit " + String(awakeMs) + " ms");
   enterDeepSleep(settings.intervalSec);
   return true;
 }
@@ -2060,7 +3066,12 @@ void handleRoot()
 {
   markActivity();
   server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, "text/html", setupComplete ? INDEX_HTML : SETUP_HTML);
+  server.sendHeader("Content-Encoding", "gzip");
+  server.sendHeader("Vary", "Accept-Encoding");
+  if (setupComplete)
+    server.send_P(200, "text/html; charset=utf-8", reinterpret_cast<PGM_P>(INDEX_HTML_GZ), INDEX_HTML_GZ_LEN);
+  else
+    server.send_P(200, "text/html; charset=utf-8", reinterpret_cast<PGM_P>(SETUP_HTML_GZ), SETUP_HTML_GZ_LEN);
 }
 
 void handleStatus()
@@ -2072,9 +3083,14 @@ void handleStatus()
   String stationIp = connected ? WiFi.localIP().toString() : "";
   String stationSsid = connected ? WiFi.SSID() : savedSsid;
   int32_t rssi = connected ? WiFi.RSSI() : 0;
+  uint32_t sketchSize = ESP.getSketchSize();
+  uint32_t otaSlotSize = ESP.getFreeSketchSpace();
+  uint32_t otaHeadroom = otaSlotSize > sketchSize ? otaSlotSize - sketchSize : 0;
+  const esp_partition_t *runningPartition = esp_ota_get_running_partition();
+  const esp_partition_t *nextUpdatePartition = esp_ota_get_next_update_partition(nullptr);
 
   String json;
-  json.reserve(1400);
+  json.reserve(1900);
   json += "{";
   json += "\"device\":{";
   json += "\"name\":" + jsonString(deviceDisplayName) + ",";
@@ -2092,8 +3108,12 @@ void handleStatus()
   json += "\"freeHeap\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"minFreeHeap\":" + String(ESP.getMinFreeHeap()) + ",";
   json += "\"flashChipSize\":" + String(ESP.getFlashChipSize()) + ",";
-  json += "\"sketchSize\":" + String(ESP.getSketchSize()) + ",";
-  json += "\"freeSketchSpace\":" + String(ESP.getFreeSketchSpace()) + ",";
+  json += "\"sketchSize\":" + String(sketchSize) + ",";
+  json += "\"freeSketchSpace\":" + String(otaSlotSize) + ",";
+  json += "\"otaSlotSize\":" + String(otaSlotSize) + ",";
+  json += "\"otaHeadroom\":" + String(otaHeadroom) + ",";
+  json += "\"otaRunningSlot\":" + jsonString(runningPartition ? runningPartition->label : "unknown") + ",";
+  json += "\"otaNextSlot\":" + jsonString(nextUpdatePartition ? nextUpdatePartition->label : "unknown") + ",";
   json += "\"version\":" + jsonString(FIRMWARE_VERSION) + ",";
   json += "\"build\":" + jsonString(String(__DATE__) + " " + __TIME__) + ",";
   json += "\"uptimeSeconds\":" + String(millis() / 1000);
@@ -2132,6 +3152,29 @@ void handleStatus()
   json += "\"apSsid\":" + jsonString(apSsid) + ",";
   json += "\"apIp\":" + jsonString(WiFi.softAPIP().toString()) + ",";
   json += "\"apClients\":" + String(WiFi.softAPgetStationNum());
+  json += "},";
+  json += "\"reliability\":{";
+  json += "\"lastResult\":" +
+          jsonString(reliabilityCounters.successfulCycles + reliabilityCounters.failedCycles == 0
+                         ? "none"
+                         : (reliabilityCounters.lastError == CycleError::None ? "success" : "error")) + ",";
+  json += "\"lastError\":" + jsonString(cycleErrorCode(reliabilityCounters.lastError)) + ",";
+  json += "\"successfulCycles\":" + String(reliabilityCounters.successfulCycles) + ",";
+  json += "\"failedCycles\":" + String(reliabilityCounters.failedCycles) + ",";
+  json += "\"consecutiveFailures\":" + String(reliabilityCounters.consecutiveFailures) + ",";
+  json += "\"wifiFailures\":" + String(reliabilityCounters.wifiFailures) + ",";
+  json += "\"dnsFailures\":" + String(reliabilityCounters.dnsFailures) + ",";
+  json += "\"brokerFailures\":" + String(reliabilityCounters.brokerFailures) + ",";
+  json += "\"mqttFailures\":" + String(reliabilityCounters.mqttFailures) + ",";
+  json += "\"pubackFailures\":" + String(reliabilityCounters.pubackFailures) + ",";
+  json += "\"wakeBudgetFailures\":" + String(reliabilityCounters.wakeBudgetFailures) + ",";
+  json += "\"lastAwakeMs\":" + String(reliabilityCounters.lastAwakeMs) + ",";
+  json += "\"wakeBudgetMs\":" + String(LOW_POWER_WAKE_BUDGET_MS);
+  json += "},";
+  json += "\"configuration\":{";
+  json += "\"schemaVersion\":" + String(CONFIG_SCHEMA_VERSION) + ",";
+  json += "\"generation\":" + String(configurationLoaded ? deviceConfiguration.generation : 0) + ",";
+  json += "\"activeSlot\":" + jsonString(configurationActiveSlot == 0 ? "A" : (configurationActiveSlot == 1 ? "B" : "none"));
   json += "}";
   json += "}";
 
@@ -2409,8 +3452,14 @@ void handleWifiForget()
     sendJson(409, "{\"ok\":false,\"message\":\"Warte zuerst den laufenden WLAN-Test ab\"}");
     return;
   }
-  preferences.remove("ssid");
-  preferences.remove("password");
+  ConfigRecordV1 updated = deviceConfiguration;
+  copyConfigurationString(updated.ssid, "");
+  copyConfigurationString(updated.wifiPassword, "");
+  if (!commitConfiguration(updated))
+  {
+    sendJson(507, "{\"ok\":false,\"message\":\"WLAN konnte nicht sicher aus der Konfiguration entfernt werden\"}");
+    return;
+  }
   savedSsid = "";
   savedPassword = "";
   WiFi.disconnect(false, false);
@@ -2552,14 +3601,19 @@ void handleGetSettings()
   bool ready = settingsReadyForLowPower(settings, readyMessage);
 
   String json;
-  json.reserve(900);
+  json.reserve(1100);
   json += "{";
   json += "\"mqtt\":{";
   json += "\"host\":" + jsonString(settings.mqttHost) + ",";
   json += "\"port\":" + String(settings.mqttPort) + ",";
   json += "\"user\":" + jsonString(settings.mqttUser) + ",";
   json += "\"topic\":" + jsonString(settings.mqttTopic) + ",";
+  json += "\"schemaVersion\":" + String(MQTT_SCHEMA_VERSION) + ",";
+  json += "\"stateTopic\":" + jsonString(mqttStateTopic(settings)) + ",";
+  json += "\"metaTopic\":" + jsonString(mqttMetaTopic(settings)) + ",";
   json += "\"clientId\":" + jsonString(settings.mqttClientId) + ",";
+  json += "\"integrationId\":" + jsonString(homeAssistantIntegrationId) + ",";
+  json += "\"hardwareId\":" + jsonString(deviceHardwareId) + ",";
   json += "\"retain\":" + jsonBool(settings.mqttRetain) + ",";
   json += "\"haDiscovery\":" + jsonBool(settings.haDiscovery);
   json += "},";
@@ -2697,18 +3751,31 @@ void handleSaveHardwareSettings()
     return;
   }
 
+  bool sensorConfigurationChanged = requestedSensorType != sensorType || parsedAddress != sensorI2cAddress;
+  ConfigRecordV1 updated = deviceConfiguration;
+  copyConfigurationString(updated.sensorType, requestedSensorType);
+  updated.sensorAddress = parsedAddress;
+  updated.wifiTxPower = requestedTxPower;
+  updated.idleSleepMinutes = requestedIdleSleepMinutes;
+  updated.statusLedEnabled = requestedStatusLedEnabled;
+  updated.statusLedDurationSeconds = requestedStatusLedDuration;
+  if (!commitConfiguration(updated))
+  {
+    sendJson(507, "{\"ok\":false,\"message\":\"GerÃ¤teeinstellungen konnten nicht sicher gespeichert werden\"}");
+    return;
+  }
+
   sensorType = requestedSensorType;
   sensorI2cAddress = parsedAddress;
   wifiTxPowerValue = requestedTxPower;
   idleSleepMinutes = requestedIdleSleepMinutes;
   statusLedEnabled = requestedStatusLedEnabled;
   statusLedDurationSeconds = requestedStatusLedDuration;
-  preferences.putString("sensorType", sensorType);
-  preferences.putUInt("sensorAddr", sensorI2cAddress);
-  preferences.putInt("wifiPower", wifiTxPowerValue);
-  preferences.putUInt("idleSleepMin", idleSleepMinutes);
-  preferences.putBool("statusLed", statusLedEnabled);
-  preferences.putUInt("ledDuration", statusLedDurationSeconds);
+  if (sensorConfigurationChanged)
+  {
+    markHomeAssistantDiscoveryDirty();
+    markMqttMetaDirty();
+  }
 
   applyWifiTxPower();
   if (!statusLedEnabled)
@@ -2755,18 +3822,16 @@ void handleSaveSettings()
   String mqttHost = server.hasArg("mqttHost") ? server.arg("mqttHost") : "";
   String mqttUser = server.hasArg("mqttUser") ? server.arg("mqttUser") : "";
   String mqttTopic = server.hasArg("mqttTopic") ? server.arg("mqttTopic") : "";
-  String mqttClient = server.hasArg("mqttClient") ? server.arg("mqttClient") : "";
   String mqttPassword = server.hasArg("mqttPassword") ? server.arg("mqttPassword") : "";
   mqttHost.trim();
   mqttUser.trim();
   mqttTopic.trim();
-  mqttClient.trim();
 
   long mqttPort = server.hasArg("mqttPort") ? server.arg("mqttPort").toInt() : DEFAULT_MQTT_PORT;
   long intervalSec = server.hasArg("intervalSec") ? server.arg("intervalSec").toInt() : DEFAULT_MEASUREMENT_INTERVAL_SEC;
   bool clearPassword = server.hasArg("mqttPasswordClear") && server.arg("mqttPasswordClear") == "1";
-  bool mqttRetain = server.hasArg("mqttRetain") && server.arg("mqttRetain") == "1";
-  bool haDiscovery = server.hasArg("haDiscovery") && server.arg("haDiscovery") == "1";
+  bool mqttRetain = server.hasArg("mqttRetain") ? server.arg("mqttRetain") == "1" : currentSettings.mqttRetain;
+  bool haDiscovery = server.hasArg("haDiscovery") ? server.arg("haDiscovery") == "1" : currentSettings.haDiscovery;
   float batteryCapacityMah = currentSettings.batteryCapacityMah;
   float batteryUsablePercent = currentSettings.batteryUsablePercent;
   float estimatedActiveCurrentMa = currentSettings.estimatedActiveCurrentMa;
@@ -2838,8 +3903,6 @@ void handleSaveSettings()
 
   if (mqttTopic.length() == 0)
     mqttTopic = defaultMqttTopic();
-  if (mqttClient.length() == 0)
-    mqttClient = hostName;
   if (mqttHost.length() > 128 || mqttUser.length() > 64 || mqttPassword.length() > 128)
   {
     sendJson(400, "{\"ok\":false,\"message\":\"MQTT-Zugangsdaten sind zu lang\"}");
@@ -2850,33 +3913,53 @@ void handleSaveSettings()
     sendJson(400, "{\"ok\":false,\"message\":\"MQTT-Topic darf keine Wildcards enthalten\"}");
     return;
   }
-  if (!mqttClientIdIsValid(mqttClient))
-  {
-    sendJson(400, "{\"ok\":false,\"message\":\"Client-ID darf nur Buchstaben, Zahlen, Bindestrich und Unterstrich enthalten\"}");
-    return;
-  }
+  bool discoveryConfigurationChanged = currentSettings.mqttHost != mqttHost ||
+                                       currentSettings.mqttPort != static_cast<uint16_t>(mqttPort) ||
+                                       currentSettings.mqttTopic != mqttTopic ||
+                                       currentSettings.intervalSec != static_cast<uint32_t>(intervalSec) ||
+                                       currentSettings.haDiscovery != haDiscovery;
+  bool metadataConfigurationChanged = discoveryConfigurationChanged ||
+                                      currentSettings.mqttRetain != mqttRetain;
 
-  preferences.putString("mqttHost", mqttHost);
-  preferences.putUInt("mqttPort", static_cast<uint32_t>(mqttPort));
-  preferences.putString("mqttUser", mqttUser);
-  preferences.putString("mqttTopic", mqttTopic);
-  preferences.putString("mqttClient", mqttClient);
-  preferences.putBool("mqttRetain", mqttRetain);
-  preferences.putBool("haDisc", haDiscovery);
-  preferences.putULong("intervalSec", static_cast<uint32_t>(intervalSec));
-  preferences.putFloat("batCapMah", batteryCapacityMah);
-  preferences.putFloat("batUsePct", batteryUsablePercent);
-  preferences.putFloat("actCurMa", estimatedActiveCurrentMa);
-  preferences.putFloat("actSec", estimatedActiveSeconds);
-  preferences.putFloat("slpCurMa", estimatedSleepCurrentMa);
+  ConfigRecordV1 updated = deviceConfiguration;
+  copyConfigurationString(updated.mqttHost, mqttHost);
+  updated.mqttPort = static_cast<uint16_t>(mqttPort);
+  copyConfigurationString(updated.mqttUser, mqttUser);
+  copyConfigurationString(updated.mqttTopic, mqttTopic);
+  updated.mqttRetain = mqttRetain;
+  updated.haDiscovery = haDiscovery;
+  updated.intervalSec = static_cast<uint32_t>(intervalSec);
+  updated.batteryCapacityMah = batteryCapacityMah;
+  updated.batteryUsablePercent = batteryUsablePercent;
+  updated.estimatedActiveCurrentMa = estimatedActiveCurrentMa;
+  updated.estimatedActiveSeconds = estimatedActiveSeconds;
+  updated.estimatedSleepCurrentMa = estimatedSleepCurrentMa;
   if (clearPassword)
   {
-    preferences.remove("mqttPass");
+    copyConfigurationString(updated.mqttPassword, "");
   }
   else if (mqttPassword.length() > 0)
   {
-    preferences.putString("mqttPass", mqttPassword);
+    copyConfigurationString(updated.mqttPassword, mqttPassword);
   }
+  if (!commitConfiguration(updated))
+  {
+    sendJson(507, "{\"ok\":false,\"message\":\"Einstellungen konnten nicht sicher gespeichert werden\"}");
+    return;
+  }
+
+  if (!haDiscovery && currentSettings.haDiscovery)
+  {
+    preferences.putBool(HA_DISCOVERY_CLEANUP_KEY, true);
+  }
+  else if (haDiscovery)
+  {
+    preferences.putBool(HA_DISCOVERY_CLEANUP_KEY, false);
+    if (discoveryConfigurationChanged)
+      markHomeAssistantDiscoveryDirty();
+  }
+  if (metadataConfigurationChanged)
+    markMqttMetaDirty();
 
   sendJson(200, "{\"ok\":true,\"message\":\"Einstellungen gespeichert\"}");
 }
@@ -2895,16 +3978,27 @@ void handleMqttTest()
 
   if (!ensureStationConnectedBlocking(WIFI_CONNECT_TIMEOUT_MS))
   {
-    sendJson(504, "{\"ok\":false,\"message\":\"WLAN Verbindung fehlgeschlagen\"}");
+    CycleError wifiError = WiFi.status() == WL_NO_SSID_AVAIL
+                               ? CycleError::WifiSsidNotFound
+                               : (WiFi.status() == WL_CONNECT_FAILED ? CycleError::WifiAuthFailed : CycleError::WifiTimeout);
+    String wifiErrorCode = cycleErrorCode(wifiError);
+    sendJson(504, "{\"ok\":false,\"message\":" + jsonString("WLAN Verbindung fehlgeschlagen (" + wifiErrorCode + ")") +
+                      ",\"error_code\":" + jsonString(wifiErrorCode) + "}");
     return;
   }
 
   updateSensor(true);
   updateBattery(true);
-  bool ok = publishMeasurements(settings);
+  averagedSensorSamples = sensorReadingOk() ? 1 : 0;
+  averagedBatterySamples = (!isnan(batteryVoltage) && !isinf(batteryVoltage)) ? 1 : 0;
+  advanceMeasurementSequence();
+  CycleError mqttError = CycleError::None;
+  bool ok = publishMeasurements(settings, 0, true, millis() + LOW_POWER_WAKE_BUDGET_MS, &mqttError);
   if (!ok)
   {
-    sendJson(502, "{\"ok\":false,\"message\":\"MQTT Test fehlgeschlagen\"}");
+    String mqttErrorCode = cycleErrorCode(mqttError);
+    sendJson(502, "{\"ok\":false,\"message\":" + jsonString("MQTT Test fehlgeschlagen (" + mqttErrorCode + ")") +
+                      ",\"error_code\":" + jsonString(mqttErrorCode) + "}");
     return;
   }
 
@@ -2923,7 +4017,13 @@ void handlePowerStart()
     return;
   }
 
-  preferences.putBool("lowPower", true);
+  ConfigRecordV1 updated = deviceConfiguration;
+  updated.lowPowerEnabled = 1;
+  if (!commitConfiguration(updated))
+  {
+    sendJson(507, "{\"ok\":false,\"message\":\"Batterie-Betrieb konnte nicht sicher gespeichert werden\"}");
+    return;
+  }
   lowPowerCycleScheduled = true;
   lowPowerCycleAt = millis() + 1500;
   sendJson(200, "{\"ok\":true,\"message\":\"Batterie-Betrieb startet\"}");
@@ -2933,7 +4033,13 @@ void handlePowerStop()
 {
   if (!requireAdminPassword())
     return;
-  preferences.putBool("lowPower", false);
+  ConfigRecordV1 updated = deviceConfiguration;
+  updated.lowPowerEnabled = 0;
+  if (!commitConfiguration(updated))
+  {
+    sendJson(507, "{\"ok\":false,\"message\":\"Batterie-Betrieb konnte nicht sicher deaktiviert werden\"}");
+    return;
+  }
   lowPowerCycleScheduled = false;
   measurementLedMode = false;
   sendJson(200, "{\"ok\":true,\"message\":\"Batterie-Betrieb deaktiviert\"}");
@@ -2982,8 +4088,14 @@ void handleBatteryCalibrate()
     return;
   }
 
-  preferences.putFloat("batCal", factor);
-  preferences.putFloat("batFullV", actualVoltage);
+  ConfigRecordV1 updated = deviceConfiguration;
+  updated.batteryCalibrationFactor = factor;
+  updated.batteryFullVoltage = actualVoltage;
+  if (!commitConfiguration(updated))
+  {
+    sendJson(507, "{\"ok\":false,\"message\":\"Akku-Kalibrierung konnte nicht sicher gespeichert werden\"}");
+    return;
+  }
   batteryCalibrationFactor = factor;
   batteryFullVoltage = actualVoltage;
   applyBatteryRawVoltage(batteryRawVoltage);
@@ -3008,8 +4120,14 @@ void handleBatteryCalibrationReset()
 {
   if (!requireAdminPassword())
     return;
-  preferences.remove("batCal");
-  preferences.remove("batFullV");
+  ConfigRecordV1 updated = deviceConfiguration;
+  updated.batteryCalibrationFactor = 1.0f;
+  updated.batteryFullVoltage = DEFAULT_BATTERY_FULL_VOLTAGE;
+  if (!commitConfiguration(updated))
+  {
+    sendJson(507, "{\"ok\":false,\"message\":\"Akku-Kalibrierung konnte nicht sicher zurÃ¼ckgesetzt werden\"}");
+    return;
+  }
   batteryCalibrationFactor = 1.0f;
   batteryFullVoltage = DEFAULT_BATTERY_FULL_VOLTAGE;
   updateBattery(true);
@@ -3026,8 +4144,13 @@ void handleFactoryReset()
     return;
   }
 
+  String preservedIntegrationId = homeAssistantIntegrationId;
   preferences.clear();
   preferences.putBool(FACTORY_SLEEP_SEEN_KEY, true);
+  if (mqttClientIdIsValid(preservedIntegrationId))
+    preferences.putString(INTEGRATION_ID_KEY, preservedIntegrationId);
+  preferences.putBool(HA_DISCOVERY_DIRTY_KEY, true);
+  memset(&reliabilityCounters, 0, sizeof(reliabilityCounters));
   setupComplete = false;
   lowPowerCycleScheduled = false;
   sendJson(200, "{\"ok\":true,\"message\":\"Werkseinstellungen wiederhergestellt. Neustart läuft.\"}");
@@ -3039,14 +4162,14 @@ void handleFirmwareDone()
 {
   if (!otaAuthorized)
   {
-    sendJson(401, "{\"ok\":false,\"message\":\"Update-Passwort ist falsch\"}");
+    sendJson(401, "{\"ok\":false,\"message\":\"Loginpasswort ist falsch oder fehlt\"}");
     return;
   }
 
   if (otaHasError || Update.hasError())
   {
     String message = otaMessage.length() > 0 ? otaMessage : updateErrorText();
-    sendJson(500, "{\"ok\":false,\"message\":" + jsonString(message) + "}");
+    sendJson(otaHttpStatus, "{\"ok\":false,\"message\":" + jsonString(message) + "}");
     return;
   }
 
@@ -3064,22 +4187,58 @@ void handleFirmwareUpload()
     otaAuthorized = adminPasswordMatches();
     otaHasError = false;
     otaShouldRestart = false;
+    otaUpdateStarted = false;
+    otaExpectedSize = 0;
+    otaBytesReceived = 0;
+    otaHttpStatus = 500;
     otaMessage = "";
 
     if (!otaAuthorized)
     {
       otaHasError = true;
-      otaMessage = "Update-Passwort ist falsch";
+      otaHttpStatus = 401;
+      otaMessage = "Loginpasswort ist falsch oder fehlt";
       return;
     }
 
+    String filename = upload.filename;
+    filename.toLowerCase();
+    if (!filename.endsWith(".bin"))
+    {
+      otaHasError = true;
+      otaHttpStatus = 400;
+      otaMessage = "Nur ESP32-Firmwaredateien mit der Endung .bin sind erlaubt";
+      return;
+    }
+
+    String expectedSizeHeader = server.header(FIRMWARE_SIZE_HEADER);
+    char *sizeEnd = nullptr;
+    unsigned long parsedSize = strtoul(expectedSizeHeader.c_str(), &sizeEnd, 10);
+    if (expectedSizeHeader.length() == 0 || sizeEnd == expectedSizeHeader.c_str() || *sizeEnd != '\0' || parsedSize == 0)
+    {
+      otaHasError = true;
+      otaHttpStatus = 400;
+      otaMessage = "Firmwaregröße fehlt oder ist ungültig";
+      return;
+    }
+    if (parsedSize > ESP.getFreeSketchSpace())
+    {
+      otaHasError = true;
+      otaHttpStatus = 413;
+      otaMessage = "Firmwaredatei ist größer als der freie OTA-Speicher";
+      return;
+    }
+    otaExpectedSize = static_cast<size_t>(parsedSize);
+
     debugLog("Firmware-Upload gestartet: " + upload.filename);
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH))
+    if (!Update.begin(otaExpectedSize, U_FLASH))
     {
       otaHasError = true;
       otaMessage = updateErrorText();
       debugLog("OTA-Start fehlgeschlagen: " + otaMessage);
+      return;
     }
+    otaUpdateStarted = true;
     return;
   }
 
@@ -3088,26 +4247,61 @@ void handleFirmwareUpload()
 
   if (upload.status == UPLOAD_FILE_WRITE)
   {
+    if (otaBytesReceived == 0 && (upload.currentSize == 0 || upload.buf[0] != 0xE9))
+    {
+      Update.abort();
+      otaUpdateStarted = false;
+      otaHasError = true;
+      otaHttpStatus = 400;
+      otaMessage = "Datei ist keine gültige ESP32-Firmware";
+      debugLog("OTA-Dateikopf ist ungültig");
+      return;
+    }
+    if (otaBytesReceived > otaExpectedSize || upload.currentSize > otaExpectedSize - otaBytesReceived)
+    {
+      Update.abort();
+      otaUpdateStarted = false;
+      otaHasError = true;
+      otaHttpStatus = 400;
+      otaMessage = "Empfangene Firmware ist größer als angekündigt";
+      debugLog("OTA-Größenprüfung fehlgeschlagen");
+      return;
+    }
     size_t written = Update.write(upload.buf, upload.currentSize);
     if (written != upload.currentSize)
     {
+      Update.abort();
+      otaUpdateStarted = false;
       otaHasError = true;
       otaMessage = updateErrorText();
       debugLog("OTA-Schreibvorgang fehlgeschlagen: " + otaMessage);
+      return;
     }
+    otaBytesReceived += written;
     return;
   }
 
   if (upload.status == UPLOAD_FILE_END)
   {
-    if (!Update.end(true))
+    if (otaBytesReceived != otaExpectedSize || upload.totalSize != otaExpectedSize)
     {
+      Update.abort();
+      otaUpdateStarted = false;
+      otaHasError = true;
+      otaHttpStatus = 400;
+      otaMessage = "Firmware-Upload ist unvollständig";
+      debugLog("OTA unvollständig: " + String(otaBytesReceived) + " von " + String(otaExpectedSize) + " Bytes");
+    }
+    else if (!Update.end(false))
+    {
+      otaUpdateStarted = false;
       otaHasError = true;
       otaMessage = updateErrorText();
       debugLog("OTA-Abschluss fehlgeschlagen: " + otaMessage);
     }
     else
     {
+      otaUpdateStarted = false;
       debugLog("OTA-Update abgeschlossen: " + String(upload.totalSize) + " Bytes");
     }
     return;
@@ -3115,8 +4309,11 @@ void handleFirmwareUpload()
 
   if (upload.status == UPLOAD_FILE_ABORTED)
   {
-    Update.abort();
+    if (otaUpdateStarted)
+      Update.abort();
+    otaUpdateStarted = false;
     otaHasError = true;
+    otaHttpStatus = 400;
     otaMessage = "Upload abgebrochen";
     debugLog("OTA-Update abgebrochen");
   }
@@ -3198,6 +4395,7 @@ void setup()
   analogSetPinAttenuation(VBATPIN, ADC_11db);
 
   preferences.begin("sht45wifi", false);
+  initializeConfigurationStore();
   if (shouldEnterFactorySleep())
     enterFactorySleep();
 
@@ -3206,14 +4404,20 @@ void setup()
   loadHardwareSettings();
   loadDeviceIdentity(suffix);
   loadBatteryCalibration();
-  savedSsid = preferenceString("ssid");
-  savedPassword = preferenceString("password");
+  savedSsid = configuredString(deviceConfiguration.ssid, "ssid");
+  savedPassword = configuredString(deviceConfiguration.wifiPassword, "password");
   apSsid = String(sensorType == "lm75" ? "LM75-" : "SHT45-") + suffix;
 
   sensorAvailable = probeSensor();
   sensorMessage = sensorAvailable ? "ok" : sensorModelName() + " bei " + sensorAddressHex() + " nicht gefunden";
 
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && preferences.getBool("lowPower", false))
+  esp_sleep_wakeup_cause_t wakeupCause = esp_sleep_get_wakeup_cause();
+  initializeHomeAssistantDiscoverySchedule(wakeupCause);
+  initializeMqttContractState(wakeupCause);
+  initializeReliabilityCounters();
+  bool lowPowerEnabled = configurationLoaded ? deviceConfiguration.lowPowerEnabled
+                                              : preferences.getBool("lowPower", false);
+  if (wakeupCause == ESP_SLEEP_WAKEUP_TIMER && lowPowerEnabled)
   {
     if (performLowPowerCycle())
       return;
@@ -3243,6 +4447,8 @@ void setup()
     debugLog("Setup-WLAN konnte nicht gestartet werden");
 
   dnsServer.start(DNS_PORT, "*", apIp);
+  const char *collectedHeaders[] = {FIRMWARE_SIZE_HEADER};
+  server.collectHeaders(collectedHeaders, 1);
   setupRoutes();
   server.begin();
   markActivity();
@@ -3282,8 +4488,8 @@ void loop()
 
   if (lowPowerCycleScheduled && millis() > lowPowerCycleAt)
   {
-    performLowPowerCycle();
     lowPowerCycleScheduled = false;
+    enterLowPowerStartupSleep();
   }
 
   updateSensor(false);

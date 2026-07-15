@@ -1,3 +1,4 @@
+import argparse
 import json
 import re
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,8 +33,12 @@ def status_payload():
             "minFreeHeap": 205000,
             "flashChipSize": 4194304,
             "sketchSize": 1180000,
-            "freeSketchSpace": 1300000,
-            "version": "0.1.0",
+            "freeSketchSpace": 1966080,
+            "otaSlotSize": 1966080,
+            "otaHeadroom": 786080,
+            "otaRunningSlot": "app0",
+            "otaNextSlot": "app1",
+            "version": "0.5.0",
             "build": "Preview",
             "uptimeSeconds": 123,
         },
@@ -69,6 +74,26 @@ def status_payload():
             "apSsid": "SHT45-DDEEFF",
             "apIp": "192.168.4.1",
             "apClients": 1,
+        },
+        "reliability": {
+            "lastResult": "success",
+            "lastError": "none",
+            "successfulCycles": 41,
+            "failedCycles": 1,
+            "consecutiveFailures": 0,
+            "wifiFailures": 1,
+            "dnsFailures": 0,
+            "brokerFailures": 0,
+            "mqttFailures": 0,
+            "pubackFailures": 0,
+            "wakeBudgetFailures": 0,
+            "lastAwakeMs": 2310,
+            "wakeBudgetMs": 45000,
+        },
+        "configuration": {
+            "schemaVersion": 1,
+            "generation": 7,
+            "activeSlot": "B",
         },
     }
 
@@ -158,8 +183,13 @@ class PreviewHandler(BaseHTTPRequestHandler):
                         "port": 1883,
                         "user": "",
                         "topic": "sht45/sht45-test",
-                        "clientId": "sht45-test",
-                        "retain": True,
+                        "schemaVersion": 1,
+                        "stateTopic": "sht45/sht45-test/state",
+                        "metaTopic": "sht45/sht45-test/meta",
+                        "clientId": "esp32ss-aabbccddeeff",
+                        "integrationId": "esp32ss_aabbccddeeff",
+                        "hardwareId": "esp32ss_aabbccddeeff",
+                        "retain": False,
                         "haDiscovery": True,
                     },
                     "power": {
@@ -214,4 +244,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", 8765), PreviewHandler).serve_forever()
+    parser = argparse.ArgumentParser(description="Lokale Vorschau der ESP32-Weboberfläche")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    HTTPServer((args.host, args.port), PreviewHandler).serve_forever()
