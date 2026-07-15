@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hexa1992/esp32-sensor-station/blob/main/docs/mqtt/meta-v1.schema.json",
+  "title": "ESP32 Sensor Station MQTT Metadata v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "hardware_id",
+    "integration_id",
+    "mqtt_client_id",
+    "display_name",
+    "hostname",
+    "firmware_version",
+    "sensor_model",
+    "sensor_address",
+    "capabilities",
+    "state_topic"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "hardware_id": { "type": "string", "pattern": "^esp32ss_[0-9a-f]{12}$" },
+    "integration_id": { "type": "string", "minLength": 1 },
+    "mqtt_client_id": { "type": "string", "pattern": "^esp32ss-[0-9a-f]{12}$" },
+    "display_name": { "type": "string", "minLength": 1 },
+    "hostname": { "type": "string", "minLength": 1 },
+    "firmware_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "configuration_schema_version": { "type": "integer", "minimum": 1 },
+    "sensor_model": { "enum": ["SHT45", "LM75"] },
+    "sensor_address": { "type": "string", "pattern": "^0x[0-9A-F]{2}$" },
+    "capabilities": {
+      "type": "array",
+      "minItems": 2,
+      "uniqueItems": true,
+      "items": { "enum": ["temperature", "humidity", "dew_point", "battery"] }
+    },
+    "state_topic": { "type": "string", "minLength": 1 }
+  }
+}

@@ -1,0 +1,32 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ESP32 Sensor Station
+Upstream-Contact: hexa1992
+Source: https://github.com/hexa1992/esp32-sensor-station
+
+Files: *
+Copyright: 2026 hexa1992 and contributors
+License: MIT
+
+Files: hardware/bom/*
+ hardware/enclosure/3mf/*
+ hardware/enclosure/fusion/*
+ hardware/enclosure/step/*
+Copyright: 2026 hexa1992 and contributors
+License: CERN-OHL-P-2.0
+
+Files: README.md
+ CHANGELOG.md
+ LICENSING.md
+ THIRD_PARTY_NOTICES.md
+ LICENSES/README.md
+ docs/installation/README.md
+ docs/mqtt/README.md
+ docs/releasing/README.md
+ docs/reliability/README.md
+ examples/home-assistant/README.md
+ examples/node-red/README.md
+ examples/home-assistant/images/*
+ hardware/enclosure/README.md
+ hardware/enclosure/images/*
+Copyright: 2026 hexa1992 and contributors
+License: CC-BY-4.0

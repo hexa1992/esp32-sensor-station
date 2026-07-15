@@ -1705,18 +1705,32 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
               </div>
               <div class="field">
                 <label for="mqttTopic">Topic-Basis</label>
-                <input id="mqttTopic" autocomplete="off" placeholder="sht45/station">
+                <input id="mqttTopic" autocomplete="off" placeholder="sensor-station/esp32ss_...">
               </div>
               <div class="field">
-                <label for="mqttClient">Client-ID</label>
-                <input id="mqttClient" autocomplete="off" placeholder="sht45">
+                <label for="mqttStateTopic">JSON-State-Topic</label>
+                <input id="mqttStateTopic" autocomplete="off" readonly aria-readonly="true">
+                <span class="help">Offener MQTT-Vertrag Version 1 für Home Assistant, Node-RED, openHAB, ioBroker und eigene Anwendungen.</span>
+              </div>
+              <div class="field">
+                <label for="mqttMetaTopic">Metadaten-Topic</label>
+                <input id="mqttMetaTopic" autocomplete="off" readonly aria-readonly="true">
+                <span class="help">Enthält retained Geräte-, Schema- und Fähigkeitsinformationen.</span>
+              </div>
+              <div class="field">
+                <label for="mqttClient">Technische MQTT-ID</label>
+                <input id="mqttClient" autocomplete="off" readonly aria-readonly="true">
+                <span class="help">Wird automatisch aus der Gerätehardware erzeugt und bleibt unverändert.</span>
               </div>
               <div class="field">
                 <label for="intervalSec">Messintervall</label>
                 <input id="intervalSec" type="number" min="60" max="86400" step="60" inputmode="numeric" placeholder="900">
               </div>
               <label class="check-row" for="haDiscovery"><input id="haDiscovery" type="checkbox">Home Assistant Discovery</label>
-              <label class="check-row" for="mqttRetain"><input id="mqttRetain" type="checkbox">Letzte Werte behalten</label>
+              <div class="field">
+                <label class="check-row" for="mqttRetain"><input id="mqttRetain" type="checkbox">Messwerte im Broker behalten (erweitert)</label>
+                <span class="help">Standard: aus. Retained Messwerte können nach einem Broker- oder Home-Assistant-Neustart vorübergehend veraltet erscheinen.</span>
+              </div>
               <label class="check-row" for="mqttPasswordClear"><input id="mqttPasswordClear" type="checkbox">MQTT-Passwort entfernen</label>
             </div>
             <div class="settings-divider"></div>
@@ -1782,7 +1796,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
             <div class="status-grid">
               <div class="status-row"><span>Version</span><b id="firmwareVersion">--</b></div>
               <div class="status-row"><span>Firmwaregröße</span><b id="firmwareSize">--</b></div>
-              <div class="status-row"><span>Freier OTA-Speicher</span><b id="otaSpace">--</b></div>
+              <div class="status-row"><span>Freie OTA-Reserve</span><b id="otaSpace">--</b></div>
+              <div class="status-row"><span>Aktiver OTA-Slot</span><b id="otaActiveSlot">--</b></div>
             </div>
             <div class="update-form">
               <div class="field">
@@ -1790,8 +1805,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
                 <input id="firmwareFile" type="file" accept=".bin,application/octet-stream">
               </div>
               <div class="field">
-                <label for="otaPassword">Update-Passwort</label>
-                <input id="otaPassword" type="password" autocomplete="current-password" placeholder="Optional, sonst Loginpasswort">
+                <label for="otaPassword">Loginpasswort</label>
+                <input id="otaPassword" type="password" autocomplete="current-password" placeholder="Optional, wenn bereits angemeldet">
               </div>
               <button class="primary" id="updateBtn" type="button">Update starten</button>
             </div>
@@ -1935,7 +1950,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
               <div class="panel-label">Wartung</div>
               <h2>Werkseinstellungen</h2>
             </div>
-            <p class="section-intro">Löscht WLAN, MQTT, Kalibrierung und Geräteidentität. Anschließend startet wieder der Einrichtungsassistent.</p>
+            <p class="section-intro">Löscht WLAN, MQTT, Kalibrierung und sichtbare Gerätenamen. Die technische Home-Assistant-ID bleibt erhalten, damit vorhandene Entitäten wiederverwendet werden können.</p>
             <div class="maintenance-actions">
               <div class="field">
                 <label for="factoryResetConfirm">Bestätigung</label>
@@ -1962,6 +1977,10 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
               <div class="device-info-item"><span>Minimal freier RAM</span><b id="infoMinHeap">--</b></div>
               <div class="device-info-item"><span>Freier OTA-Speicher</span><b id="infoOtaFree">--</b></div>
               <div class="device-info-item"><span>Laufzeit</span><b id="infoUptime">--</b></div>
+              <div class="device-info-item"><span>Letzter Messzyklus</span><b id="infoLastCycle">--</b></div>
+              <div class="device-info-item"><span>Zyklen erfolgreich / fehlerhaft</span><b id="infoCycleTotals">--</b></div>
+              <div class="device-info-item"><span>Letzter Zyklusfehler</span><b id="infoCycleError">--</b></div>
+              <div class="device-info-item"><span>Konfigurationsspeicher</span><b id="infoConfigStore">--</b></div>
             </div>
             <div class="resource-grid">
               <div>
@@ -2079,9 +2098,14 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       } catch (_) {}
     }
 
-    function authUrl(url) {
-      const join = url.includes("?") ? "&" : "?";
-      return url + join + "token=" + encodeURIComponent(currentAdminPassword());
+    function authOptions(options = {}, password = currentAdminPassword()) {
+      const headers = { ...(options.headers || {}) };
+      if (password) headers.Authorization = "Bearer " + password;
+      return { ...options, headers };
+    }
+
+    function authFetch(url, options = {}, password = currentAdminPassword()) {
+      return fetch(url, authOptions(options, password));
     }
 
     function addAdminPassword(body) {
@@ -2093,7 +2117,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const res = await fetch(url, { ...options, signal: controller.signal });
+        const res = await authFetch(url, { ...options, signal: controller.signal });
         const data = await res.json();
         return { res, data };
       } catch (error) {
@@ -2338,6 +2362,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       const battery = data.battery || {};
       const wifi = data.wifi || {};
       const device = data.device || {};
+      const reliability = data.reliability || {};
+      const configuration = data.configuration || {};
       const supportsHumidity = sensor.supportsHumidity !== false;
 
       const displayName = device.name || "Sensor Station";
@@ -2372,7 +2398,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       $("sensorState").textContent = sensor.ok ? (sensor.model || "Sensor") + " bereit" : (sensor.message || "Nicht erreichbar");
       $("firmwareVersion").textContent = device.version || "--";
       $("firmwareSize").textContent = formatBytes(device.sketchSize);
-      $("otaSpace").textContent = formatBytes(device.freeSketchSpace);
+      $("otaSpace").textContent = formatBytes(device.otaHeadroom);
+      $("otaActiveSlot").textContent = device.otaRunningSlot || "--";
       $("infoChipId").textContent = device.id || "--";
       $("infoMac").textContent = device.macAddress || "--";
       $("infoHostname").textContent = device.mdnsName ? device.mdnsName + ".local" : (device.hostname || "--");
@@ -2380,8 +2407,16 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       $("infoVersion").textContent = device.version || "--";
       $("infoBuild").textContent = device.build || "--";
       $("infoMinHeap").textContent = formatBytes(device.minFreeHeap);
-      $("infoOtaFree").textContent = formatBytes(device.freeSketchSpace);
+      $("infoOtaFree").textContent = formatBytes(device.otaHeadroom);
       $("infoUptime").textContent = formatUptime(device.uptimeSeconds);
+      $("infoLastCycle").textContent = reliability.lastResult === "success"
+        ? "Erfolgreich · " + (reliability.lastAwakeMs || 0) + " ms"
+        : (reliability.lastResult === "error" ? "Fehlgeschlagen · " + (reliability.lastAwakeMs || 0) + " ms" : "Noch kein Batteriezyklus");
+      $("infoCycleTotals").textContent = (reliability.successfulCycles || 0) + " / " + (reliability.failedCycles || 0);
+      $("infoCycleError").textContent = reliability.lastError && reliability.lastError !== "none" ? reliability.lastError : "Kein Fehler";
+      $("infoConfigStore").textContent = configuration.schemaVersion
+        ? "v" + configuration.schemaVersion + " · Slot " + (configuration.activeSlot || "--") + " · Generation " + (configuration.generation || 0)
+        : "Noch nicht initialisiert";
 
       const heapTotal = numberValue(device.heapSize) ? device.heapSize : 0;
       const heapFree = numberValue(device.freeHeap) ? device.freeHeap : 0;
@@ -2417,7 +2452,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     async function loadDebugLog() {
       if (!$("debugEnabled").checked) return;
       try {
-        const res = await fetch(authUrl("/api/debug/log"), { cache: "no-store" });
+        const res = await authFetch("/api/debug/log", { cache: "no-store" });
         const text = await res.text();
         if (!res.ok) {
           let message = "Debug-Protokoll konnte nicht geladen werden.";
@@ -2457,7 +2492,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       if (!requireAdminInput((text, tone) => setDebugStatus(text, tone))) return;
       $("debugClearBtn").disabled = true;
       try {
-        const res = await fetch(authUrl("/api/debug/clear"), { method: "POST" });
+        const res = await authFetch("/api/debug/clear", { method: "POST" });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.message || "Protokoll konnte nicht gelöscht werden.");
         $("debugOutput").textContent = "Noch keine Meldungen.";
@@ -2476,10 +2511,12 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       $("mqttPort").value = mqtt.port || 1883;
       $("mqttUser").value = mqtt.user || "";
       $("mqttTopic").value = mqtt.topic || "";
+      $("mqttStateTopic").value = mqtt.stateTopic || ((mqtt.topic || "") + "/state");
+      $("mqttMetaTopic").value = mqtt.metaTopic || ((mqtt.topic || "") + "/meta");
       $("mqttClient").value = mqtt.clientId || "";
       $("mqttPassword").value = "";
       $("mqttPasswordClear").checked = false;
-      $("mqttRetain").checked = mqtt.retain !== false;
+      $("mqttRetain").checked = mqtt.retain === true;
       $("haDiscovery").checked = power.haDiscovery === undefined ? mqtt.haDiscovery !== false : mqtt.haDiscovery !== false;
       $("intervalSec").value = power.intervalSec || 900;
       $("powerModeLabel").textContent = power.lowPowerEnabled ? "Aktiv" : "Setup";
@@ -2498,6 +2535,12 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       $("estimatedActiveSeconds").value = inputNumber(estimationModel.activeSeconds, 1);
       $("estimatedSleepCurrentMa").value = inputNumber(estimationModel.sleepCurrentMa, 2);
       updateEstimatePreview();
+    }
+
+    function updateMqttDerivedTopics() {
+      const base = $("mqttTopic").value.trim();
+      $("mqttStateTopic").value = base ? base + "/state" : "";
+      $("mqttMetaTopic").value = base ? base + "/meta" : "";
     }
 
     function setHardwareNotice(text, tone) {
@@ -2594,7 +2637,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       button.disabled = true;
       setHardwareNotice("I²C-Bus wird durchsucht...", "");
       try {
-        const res = await fetch(authUrl("/api/i2c/scan"), { method: "POST" });
+        const res = await authFetch("/api/i2c/scan", { method: "POST" });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.message || "I²C-Suche fehlgeschlagen.");
         renderI2cScan(data);
@@ -2806,8 +2849,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3500);
         try {
-          const url = "/api/wifi/connect/status?token=" + encodeURIComponent(adminPassword);
-          const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+          const url = "/api/wifi/connect/status";
+          const res = await authFetch(url, { cache: "no-store", signal: controller.signal }, adminPassword);
           const data = await res.json();
           if (!res.ok || !data.ok) {
             const error = new Error(data.message || "Verbindungsstatus nicht verfügbar");
@@ -2873,7 +2916,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       $("forgetBtn").disabled = true;
       setNotice("WLAN wird entfernt...", "");
       try {
-        const res = await fetch(authUrl("/api/wifi/forget"), { method: "POST" });
+        const res = await authFetch("/api/wifi/forget", { method: "POST" });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.message || "Nicht entfernt");
         $("password").value = "";
@@ -2894,7 +2937,6 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       body.set("mqttPassword", $("mqttPassword").value || "");
       body.set("mqttPasswordClear", $("mqttPasswordClear").checked ? "1" : "0");
       body.set("mqttTopic", $("mqttTopic").value.trim());
-      body.set("mqttClient", $("mqttClient").value.trim());
       body.set("intervalSec", $("intervalSec").value || "900");
       body.set("batteryCapacityMah", $("batteryCapacityMah").value || "500");
       body.set("batteryUsablePercent", $("batteryUsablePercent").value || "85");
@@ -2927,9 +2969,15 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       try {
         await saveSettings(false);
         setSettingsNotice("MQTT-Test läuft...", "");
-        const res = await fetch(authUrl("/api/mqtt/test"), { method: "POST" });
+        const res = await authFetch("/api/mqtt/test", { method: "POST" });
         const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.message || "MQTT Test fehlgeschlagen");
+        if (!res.ok || !data.ok) {
+          const message = data.message || "MQTT Test fehlgeschlagen";
+          const detail = data.error_code && !message.includes(data.error_code)
+            ? " (" + data.error_code + ")"
+            : "";
+          throw new Error(message + detail);
+        }
         setSettingsNotice("MQTT Test gesendet.", "good");
       } catch (error) {
         setSettingsNotice(error.message || "MQTT Test fehlgeschlagen.", "bad");
@@ -2947,7 +2995,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       try {
         await saveSettings(false);
         setSettingsNotice("Batterie-Betrieb startet...", "");
-        const { res, data } = await fetchJsonWithTimeout(authUrl("/api/power/start"), { method: "POST" }, 9000);
+        const { res, data } = await fetchJsonWithTimeout("/api/power/start", { method: "POST" }, 9000);
         if (!res.ok || !data.ok) throw new Error(data.message || "Start fehlgeschlagen");
         setSettingsNotice("Der ESP sendet jetzt einmal und geht dann schlafen.", "good");
         setTimeout(() => {
@@ -2968,7 +3016,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       if (!requireAdminInput(setSettingsNotice)) return;
       $("powerStopBtn").disabled = true;
       try {
-        const res = await fetch(authUrl("/api/power/stop"), { method: "POST" });
+        const res = await authFetch("/api/power/stop", { method: "POST" });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.message || "Stop fehlgeschlagen");
         setSettingsNotice("Batterie-Betrieb deaktiviert.", "good");
@@ -3013,7 +3061,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       $("batteryCalResetBtn").disabled = true;
       setBatteryCalNotice("Kalibrierung wird zurückgesetzt...", "");
       try {
-        const res = await fetch(authUrl("/api/battery/calibration/reset"), { method: "POST" });
+        const res = await authFetch("/api/battery/calibration/reset", { method: "POST" });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.message || "Reset fehlgeschlagen");
         setBatteryCalNotice("Akku-Kalibrierung zurückgesetzt.", "good");
@@ -3040,8 +3088,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       }
 
       if (!token) {
-        setUpdateNotice("Update- oder Loginpasswort fehlt.", "bad");
-        showLogin("Bitte zuerst anmelden oder das OTA-Passwort eintragen.", "bad");
+        setUpdateNotice("Loginpasswort fehlt.", "bad");
+        showLogin("Bitte zuerst anmelden oder das Loginpasswort eintragen.", "bad");
         return;
       }
 
@@ -3092,7 +3140,9 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
         setUpdateNotice("Verbindung während des Updates verloren.", "bad");
       };
 
-      xhr.open("POST", "/api/firmware?token=" + encodeURIComponent(token));
+      xhr.open("POST", "/api/firmware");
+      xhr.setRequestHeader("Authorization", "Bearer " + token);
+      xhr.setRequestHeader("X-Firmware-Size", String(file.size));
       xhr.send(form);
     }
 
@@ -3160,6 +3210,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     });
     $("connectBtn").addEventListener("click", connectWifi);
     $("forgetBtn").addEventListener("click", forgetWifi);
+    $("mqttTopic").addEventListener("input", updateMqttDerivedTopics);
     $("intervalSec").addEventListener("input", updateEstimatePreview);
     ["batteryCapacityMah", "batteryUsablePercent", "estimatedActiveCurrentMa", "estimatedActiveSeconds", "estimatedSleepCurrentMa"]
       .forEach((id) => $(id).addEventListener("input", updateEstimatePreview));
@@ -4499,8 +4550,9 @@ const char SETUP_HTML[] PROGMEM = R"SETUPHTML(
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3500);
         try {
-          const url = "/api/wifi/connect/status?token=" + encodeURIComponent(admin);
-          const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+          const url = "/api/wifi/connect/status";
+          const headers = admin ? { Authorization: "Bearer " + admin } : {};
+          const res = await fetch(url, { cache: "no-store", signal: controller.signal, headers });
           const data = await res.json();
           if (!res.ok || !data.ok) {
             const error = new Error(data.message || "Verbindungsstatus nicht verfügbar");

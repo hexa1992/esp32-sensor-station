@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hexa1992/esp32-sensor-station/blob/main/docs/mqtt/state-v1.schema.json",
+  "title": "ESP32 Sensor Station MQTT State v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "sequence",
+    "hardware_id",
+    "temperature_c",
+    "temperature_f",
+    "humidity_percent",
+    "dew_point_c",
+    "battery_voltage",
+    "battery_percent",
+    "battery_state",
+    "rssi",
+    "interval_seconds",
+    "awake_ms",
+    "awake_seconds",
+    "firmware_version",
+    "measurement_samples",
+    "battery_samples",
+    "battery_raw_voltage",
+    "device",
+    "sensor_model",
+    "sensor_address",
+    "sensor_ok",
+    "error_code"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "sequence": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "hardware_id": { "type": "string", "pattern": "^esp32ss_[0-9a-f]{12}$" },
+    "temperature_c": { "type": ["number", "null"] },
+    "temperature_f": { "type": ["number", "null"] },
+    "humidity_percent": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+    "dew_point_c": { "type": ["number", "null"] },
+    "battery_voltage": { "type": ["number", "null"], "minimum": 0 },
+    "battery_percent": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+    "battery_state": { "enum": ["unknown", "critical", "low", "good", "full"] },
+    "rssi": { "type": ["number", "null"] },
+    "ip": { "type": "string" },
+    "interval_seconds": { "type": "integer", "minimum": 60, "maximum": 86400 },
+    "awake_ms": { "type": ["integer", "null"], "minimum": 0 },
+    "awake_seconds": { "type": ["number", "null"], "minimum": 0 },
+    "firmware_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "measurement_samples": { "type": "integer", "minimum": 0, "maximum": 7 },
+    "battery_samples": { "type": "integer", "minimum": 0, "maximum": 7 },
+    "battery_raw_voltage": { "type": ["number", "null"], "minimum": 0 },
+    "device": { "type": "string", "minLength": 1 },
+    "sensor_model": { "enum": ["SHT45", "LM75"] },
+    "sensor_address": { "type": "string", "pattern": "^0x[0-9A-F]{2}$" },
+    "last_cycle_result": { "enum": ["none", "success", "error"] },
+    "last_cycle_error": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "sensor_not_found",
+        "sensor_no_valid_samples",
+        "sensor_read_failed",
+        "battery_read_failed",
+        "wifi_ssid_not_found",
+        "wifi_auth_failed",
+        "wifi_timeout",
+        "dns_failed",
+        "broker_connect_failed",
+        "mqtt_connack_timeout",
+        "mqtt_auth_failed",
+        "mqtt_rejected",
+        "mqtt_protocol_error",
+        "mqtt_write_failed",
+        "mqtt_puback_timeout",
+        "wake_budget_exhausted"
+      ]
+    },
+    "successful_cycles": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "failed_cycles": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "consecutive_failures": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "wifi_failures": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "dns_failures": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "broker_failures": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "mqtt_failures": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "puback_failures": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "wake_budget_failures": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "last_cycle_awake_ms": { "type": "integer", "minimum": 0 },
+    "wake_budget_ms": { "type": "integer", "minimum": 1000 },
+    "sensor_ok": { "type": "boolean" },
+    "error_code": {
+      "type": ["string", "null"],
+      "enum": [null, "sensor_not_found", "sensor_no_valid_samples", "sensor_read_failed"]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "sensor_ok": { "const": true } } },
+      "then": {
+        "properties": {
+          "temperature_c": { "type": "number" },
+          "error_code": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "error_code": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

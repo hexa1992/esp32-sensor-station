@@ -2,6 +2,18 @@
 
 PlatformIO-Projekt für ein Adafruit ESP32 Feather HUZZAH32 mit SHT45- oder LM75-Sensor und LiPo-Akku.
 
+[![Firmware CI](https://github.com/hexa1992/esp32-sensor-station/actions/workflows/firmware-ci.yml/badge.svg)](https://github.com/hexa1992/esp32-sensor-station/actions/workflows/firmware-ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/hexa1992/esp32-sensor-station?display_name=tag)](https://github.com/hexa1992/esp32-sensor-station/releases)
+[![Software-Lizenz: MIT](https://img.shields.io/badge/Software-MIT-yellow.svg)](LICENSE)
+
+## Schnellstart für Nachbauer
+
+- **Ohne Entwicklungsumgebung:** [Web-Installer öffnen](https://hexa1992.github.io/esp32-sensor-station/)
+- **Fertige Dateien:** [GitHub Releases](https://github.com/hexa1992/esp32-sensor-station/releases)
+- **Bau, Verdrahtung und Einrichtung:** [vollständige Installationsanleitung](docs/installation/README.md)
+
+Der Web-Installer und die Release-Downloads werden erst nach Veröffentlichung eines geprüften Releases bereitgestellt. Unterstützte Referenzhardware ist das Adafruit ESP32 Feather HUZZAH32 mit 4 MiB Flash.
+
 ## Hardware
 
 - Sensor VIN -> 3V
@@ -33,9 +45,9 @@ Kalibrierung und automatischer Messzyklus verwenden jeweils sieben Messpunkte. B
 
 ## Nutzung
 
-1. Ordner in VS Code mit PlatformIO öffnen.
-2. Board per USB verbinden.
-3. `PlatformIO: Upload` ausführen.
+1. Firmware über den [Web-Installer](https://hexa1992.github.io/esp32-sensor-station/) installieren oder den Ordner in VS Code mit PlatformIO öffnen.
+2. Board per USB-Datenkabel verbinden.
+3. Bei lokaler Entwicklung `PlatformIO: Upload` ausführen.
 4. Bei einem frisch beschriebenen Gerät einmal den Reset-Taster drücken, um den Auslieferungsmodus zu verlassen.
 5. Nach dem Start mit dem WLAN `SHT45-XXXXXX` verbinden.
 6. Passwort: `sht45-setup`
@@ -89,7 +101,7 @@ Nach einem fehlgeschlagenen Verbindungstest wird der Funkteil vor der nächsten 
 
 Das Loginpasswort wird später für geschützte Aktionen genutzt, z.B. WLAN ändern, MQTT speichern, Akku kalibrieren, Batterie-Betrieb starten und OTA-Updates.
 
-Im Wartungsbereich der Webseite gibt es `Werkseinstellungen`. Damit werden alle gespeicherten Einstellungen gelöscht, inklusive WLAN, MQTT, Akku-Kalibrierung, Gerätename, `.local` Adresse und Loginpasswort. Nach dem Neustart startet wieder der Setup-Assistent.
+Im Wartungsbereich der Webseite gibt es `Werkseinstellungen`. Damit werden die Benutzereinstellungen gelöscht, inklusive WLAN, MQTT, Akku-Kalibrierung, Gerätename, `.local` Adresse und Loginpasswort. Die unveränderliche Home-Assistant-Integrationskennung bleibt erhalten, damit ein erneut eingerichtetes Gerät seine bisherigen Entitäten wiederverwenden kann. Nach dem Neustart startet wieder der Setup-Assistent.
 
 Für mehrere Stationen empfiehlt sich ein Namensschema wie:
 
@@ -111,12 +123,14 @@ Im Setup-Modus blinkt die LED an GPIO 13, solange keine Verbindung zum Heim-WLAN
 
 Nach dem ersten USB-Upload kannst du neue Firmware direkt über die Webseite einspielen.
 
-1. In PlatformIO `Build` ausführen.
-2. Die erzeugte Datei auswählen: `.pio/build/featheresp32/firmware.bin`
+1. Aus dem passenden [GitHub-Release](https://github.com/hexa1992/esp32-sensor-station/releases) die Datei `esp32-sensor-station-<version>-ota.bin` laden. Bei einem lokalen Build entspricht sie `dist/esp32-sensor-station-<version>-ota.bin` beziehungsweise `.pio/build/featheresp32/firmware.bin`.
+2. Die OTA-Datei auswählen.
 3. In der Webseite unter `Firmware / OTA Update` hochladen.
-4. Standard-Updatepasswort eingeben: `sht45-update`
+4. Mit dem persönlichen Loginpasswort bestätigen oder zuvor an der Weboberfläche anmelden.
 
-Das Updatepasswort steht in `src/main.cpp` als `OTA_PASSWORD` und kann dort geändert werden.
+Nach abgeschlossener Einrichtung existiert kein universelles Updatepasswort. Geschützte Requests übertragen das persönliche Loginpasswort im `Authorization`-Header und nicht in der URL. Die Firmware prüft vor dem Schreiben Dateiendung, angekündigte Größe, verfügbaren OTA-Speicher und den ESP32-Imagekopf. Ein unvollständiger oder abgebrochener Upload wird verworfen.
+
+Neue USB-Installationen verwenden `partitions_ota.csv` mit zwei 1.875-MiB-Firmware-Slots. NVS und OTA-Metadaten behalten ihre bisherigen Adressen, sodass ein USB-Upload des neuen Layouts vorhandene Einstellungen nicht löscht. Ein normales OTA-Update kann die Partitionstabelle technisch nicht ersetzen; ältere Installationen behalten daher zunächst ihre bisherigen 1.25-MiB-Slots. Der Build bricht ab, sobald eine Firmware für diese älteren Slots zu groß würde. Für die einmalige Umstellung auf das größere Layout ist ein USB-Upload erforderlich.
 
 ## MQTT und Batterie-Betrieb
 
@@ -127,11 +141,12 @@ Dort kannst du einstellen:
 - MQTT Broker Host/IP
 - MQTT Port, Standard `1883`
 - MQTT Benutzer und Passwort
-- Topic Basis, z.B. `sht45/wohnzimmer`
-- Client ID
+- Topic-Basis; bei Neuinstallationen automatisch `sensor-station/<hardware_id>`
+- automatisch erzeugte, unveränderliche technische MQTT-ID
+- schreibgeschützte Anzeige des JSON-State- und Meta-Topics
 - Messintervall in Sekunden
 - Home Assistant MQTT Discovery
-- Retained MQTT Werte
+- optionale retained Messwerte für erweiterte generische MQTT-Anwendungen
 
 Mit `MQTT testen` sendet der ESP einmal sofort Messwerte an den Broker.
 
@@ -139,19 +154,32 @@ Mit `Betrieb starten` wird die Konfiguration gespeichert, ein Messwert gesendet 
 
 Nach jedem Aufwachen bleiben WLAN und Setup-Access-Point zunächst ausgeschaltet. Nach einer kurzen Beruhigungszeit misst die Firmware Temperatur, Luftfeuchte und Akkuspannung siebenmal und veröffentlicht robuste Mittelwerte. Erst danach wird WLAN aktiviert. Auch die WLAN-Signalstärke wird aus mehreren Messungen gemittelt.
 
+Ein autonomer Zyklus besitzt ein gemeinsames Wachzeitbudget von 45 Sekunden. DNS-, Broker- und MQTT-Schritte können dieses Budget nicht durch unbeschränkte Wiederholungen verlängern. Vorübergehende MQTT-Fehler werden höchstens einmal wiederholt; falsche Anmeldedaten und andere dauerhafte Fehler nicht. Danach geht das Gerät regulär bis zum nächsten Messintervall schlafen und versucht selbstständig erneut.
+
 Bei einem manuellen Reset oder Power-On startet der ESP weiter im Setup-Modus mit Weboberfläche. So kommst du immer wieder an die Einstellungen, ohne einen Spezialknopf drücken zu müssen.
 
 ## MQTT Topics
 
-Bei Topic Basis `sht45/wohnzimmer` sendet der ESP:
+Bei der Topic-Basis `sensor-station/esp32ss_a1b2c3d4e5f6` sendet der ESP:
 
-- `sht45/wohnzimmer/state` als JSON mit allen Werten
-- `sht45/wohnzimmer/temperature`
-- `sht45/wohnzimmer/humidity` (nur SHT45)
-- `sht45/wohnzimmer/battery_percent`
-- `sht45/wohnzimmer/battery_voltage`
+- `sensor-station/esp32ss_a1b2c3d4e5f6/state` als kanonischen JSON-Messzustand
+- `sensor-station/esp32ss_a1b2c3d4e5f6/meta` als retained Geräte- und Schema-Beschreibung
+- `sensor-station/esp32ss_a1b2c3d4e5f6/temperature`
+- `sensor-station/esp32ss_a1b2c3d4e5f6/humidity` (nur SHT45)
+- `sensor-station/esp32ss_a1b2c3d4e5f6/battery_percent`
+- `sensor-station/esp32ss_a1b2c3d4e5f6/battery_voltage`
 
-Der JSON-State enthält zusätzlich technische Werte wie `awake_seconds`, `firmware_version`, Sample-Anzahlen, rohe Akkuspannung, Sensormodell und I²C-Adresse.
+Bestehende Geräte behalten beim Update ihre konfigurierte Topic-Basis, beispielsweise `sht45/wohnzimmer`. Neue Integrationen sollen das `state`-Topic verwenden; die Einzeltopics bleiben für bestehende Anwendungen erhalten.
+
+Der offene MQTT-Vertrag Version 1 enthält unter anderem `schema_version`, eine über Deep Sleep fortlaufende `sequence`, `hardware_id`, `sensor_ok`, `error_code`, `awake_seconds`, Firmwareversion, Sample-Anzahlen, rohe Akkuspannung, Sensormodell und I²C-Adresse. Ungültige Messgrößen werden als JSON `null` veröffentlicht.
+
+Zusätzlich meldet der State den Erfolg des vorherigen Batteriezyklus, einen differenzierten Verbindungsfehler und über Deep Sleep erhaltene Erfolgs- und Fehlerzähler. Damit lassen sich WLAN-, DNS-, Broker- und PUBACK-Probleme unterscheiden, ohne Home-Assistant-spezifische Logik zu benötigen.
+
+Messwerte sind bei neuen Installationen standardmäßig nicht retained. Damit erscheint nach einem Broker- oder Home-Assistant-Neustart kein alter Messwert erneut als aktuell. Die erweiterte Retain-Option kann für generische Anwendungen eingeschaltet werden; vorhandene gespeicherte Einstellungen bleiben bei einem Update erhalten.
+
+Die vollständige Feld- und Topic-Referenz, JSON-Schemas, Beispiel-Payloads und Mosquitto-Befehle stehen in der [MQTT-Vertragsdokumentation](docs/mqtt/README.md). Ein direkt importierbarer [Node-RED-Beispielflow](examples/node-red/esp32-sensor-station-flow.json) zeigt die systemneutrale Verarbeitung.
+
+Der [Zuverlässigkeits- und Hardwaretest-Leitfaden](docs/reliability/README.md) beschreibt Ausfalltests für WLAN, DNS, Broker, CONNACK und PUBACK. Für reproduzierbare MQTT-Fehler liegt ein kleiner lokaler Testserver unter `tools/mqtt_fault_server.py` bei.
 
 Wenn Home Assistant Discovery aktiv ist, erzeugt der ESP passende Discovery-Topics unter `homeassistant/sensor/.../config`.
 
@@ -163,7 +191,11 @@ Home Assistant erhält folgende Entitäten:
 - WLAN-Signalstärke
 - Wachzeit pro Messzyklus
 
-Die Discovery-Nachrichten werden retained veröffentlicht und bei jedem Messzyklus aktualisiert. Dadurch ersetzt eine neue Firmware auch fehlerhafte ältere Discovery-Daten automatisch.
+Die Discovery-Nachrichten werden retained veröffentlicht und bei Power-On, Firmware- oder Konfigurationsänderungen, einem manuellen MQTT-Test sowie spätestens einmal täglich aktualisiert. Das reduziert die Wachzeit und hält die Home-Assistant-Konfiguration trotzdem selbstheilend.
+
+Der im Setup vergebene Gerätename bleibt als sichtbares Präfix erhalten. Ein Gerät namens `Wohnzimmer` erscheint deshalb beispielsweise mit `Wohnzimmer Temperatur`, `Wohnzimmer Luftfeuchte` und `Wohnzimmer Akku`. Die unsichtbaren technischen Kennungen bleiben unabhängig davon stabil, sodass Umbenennen oder ein Firmwareupdate keine doppelten Entitäten erzeugt. Bestehende Installationen übernehmen beim Update ihre bisherige Home-Assistant-Kennung automatisch.
+
+Nach drei ausgebliebenen Messintervallen, mindestens jedoch nach fünf Minuten, markiert Home Assistant die Messwerte als nicht verfügbar. Technische Werte wie WLAN-Signal, Akkuspannung und Wachzeit werden als optionale Diagnoseentitäten angelegt.
 
 ## Home Assistant Dashboard
 
@@ -179,11 +211,21 @@ Die Laufzeitprognose in der Webseite ist eine Näherung für den Akku und kann i
 
 ## Entwicklung und Tests
 
-Der statische Projektvalidator prüft Home-Assistant-Discovery, MQTT-Templates, NVS-Schlüssel, Akku-Kennlinie, Webseiten-IDs, HTTP-Routen und den asynchronen WLAN-Scan:
+Der statische Projektvalidator prüft Home-Assistant-Discovery, den MQTT-Vertrag samt JSON-Schemas und Beispiel-Payloads, NVS-Schlüssel, Akku-Kennlinie, Webseiten-IDs, HTTP-Routen und den asynchronen WLAN-Scan:
 
 ```powershell
 python tools\validate_firmware.py
 ```
+
+Vor jedem PlatformIO-Build erzeugt `tools/generate_web_assets.py` deterministisch komprimierte Webressourcen aus dem lesbaren Quelltext in `src/web_page.h`. `tools/check_firmware_size.py` meldet die Reserve des neuen OTA-Layouts und verhindert Builds, die nicht mehr drahtlos auf ältere Installationen passen.
+
+Die Build-Plattform ist versionsfest konfiguriert. `tools/configure_reproducible_build.py` setzt einen stabilen Quellzeitstempel; `tools/package_release.py` erzeugt anschließend unter `dist/` Factory- und OTA-Images, Web-Installer-Manifest, Build-Metadaten und SHA-256-Prüfsummen. Die Dateien lassen sich separat prüfen:
+
+```powershell
+python tools\validate_release.py
+```
+
+GitHub Actions validiert jeden Branch und Pull Request. Ein Tag wie `v0.5.0` erzeugt einen kontrollierbaren Release-Entwurf; die genaue Freigabefolge steht in der [Release-Dokumentation](docs/releasing/README.md).
 
 Für Browser- und Layouttests kann die Weboberfläche mit simulierten Gerätedaten gestartet werden:
 
@@ -192,3 +234,21 @@ python tools\preview_server.py
 ```
 
 Danach sind Dashboard und Setup unter `http://127.0.0.1:8765/` beziehungsweise `http://127.0.0.1:8765/setup` erreichbar.
+
+Der erzeugte Web-Installer lässt sich nach einem Build separat prüfen:
+
+```powershell
+python tools\preview_installer.py
+```
+
+Er ist anschließend unter `http://127.0.0.1:8766/` erreichbar. Die echte USB-Installation benötigt bei der Veröffentlichung weiterhin HTTPS.
+
+## Lizenzen
+
+Das Projekt verwendet getrennte, freizügige Lizenzen:
+
+- Firmware, Weboberfläche, Werkzeuge, Schemas und Integrationsbeispiele: [MIT](LICENSE)
+- Stückliste, CAD- und 3D-Druckdateien: [CERN-OHL-P-2.0](LICENSES/CERN-OHL-P-2.0.txt)
+- Dokumentation, Screenshots und Fotos: [CC BY 4.0](LICENSES/CC-BY-4.0.txt)
+
+Die genaue pfadbezogene Zuordnung, ein Attributionsbeispiel und Hinweise zu Fremdkomponenten stehen in [`LICENSING.md`](LICENSING.md) und [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Veröffentlichte Firmwarepakete enthalten die Lizenztexte und Fremdlizenzhinweise gemeinsam mit den Binärdateien.
