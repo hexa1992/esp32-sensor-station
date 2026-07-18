@@ -55,3 +55,18 @@ Als Broker wird am ESP32 die LAN-IP des Rechners und Port `1884` eingetragen. Wi
 - Nach Wiederherstellung von WLAN und Broker sendet das Gerät ohne Werkseinstellungen oder Neueinrichtung weiter.
 - Home-Assistant-IDs, Entity-Namen und Topic-Basis bleiben durch alle Tests unverändert.
 - Ein unterbrochener Speichervorgang kann höchstens die gerade angeforderte Änderung verwerfen, nicht die vorherige gültige Konfiguration zerstören.
+
+## Abgenommener Web-Installer-Test
+
+Am 18. Juli 2026 wurde der öffentliche Web-Installer für Version 0.5.0 mit einem Adafruit ESP32 Feather HUZZAH32 und angeschlossenem SHT45 Ende-zu-Ende getestet. Dabei wurde die Option **Gerät löschen** bewusst aktiviert.
+
+Erfolgreich geprüft wurden:
+
+- Download und vollständige USB-Installation der öffentlich bereitgestellten Firmware
+- Löschen der bisherigen WLAN-, MQTT- und Geräteeinstellungen
+- Auslieferungsmodus, Reset und automatisches Öffnen des Einrichtungsassistenten über das Setup-WLAN
+- Einrichtung im 2,4-GHz-Heimnetz und anschließende Erreichbarkeit über die lokale Geräteadresse
+- erfolgreicher MQTT-Verbindungstest
+- automatische Home-Assistant-Discovery mit Firmwareversion 0.5.0, Hardware- und Seriennummerninformationen, Messwerten für Temperatur, Luftfeuchte, Taupunkt und Akku sowie den vorgesehenen Diagnoseentitäten
+
+Damit ist der Veröffentlichungsweg vom GitHub-Release über GitHub Pages bis zur frischen Inbetriebnahme und Home-Assistant-Integration auf echter Referenzhardware für Version 0.5.0 bestätigt.
