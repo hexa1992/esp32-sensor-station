@@ -404,19 +404,24 @@ require(
     'PLATFORMIO_CORE_VERSION: "6.1.19"' in CI_WORKFLOW
     and "python tools/validate_firmware.py" in CI_WORKFLOW
     and "python tools/validate_release.py" in CI_WORKFLOW
-    and "actions/upload-artifact@v4" in CI_WORKFLOW,
+    and "actions/cache@v6" in CI_WORKFLOW
+    and "actions/upload-artifact@v7" in CI_WORKFLOW,
     "Firmware-CI validiert oder veröffentlicht Build-Artefakte nicht vollständig",
 )
 require(
     'tags:\n      - "v*"' in RELEASE_WORKFLOW
     and '"v${version}"' in RELEASE_WORKFLOW
     and "gh release create" in RELEASE_WORKFLOW
+    and "actions/cache@v6" in RELEASE_WORKFLOW
     and "--draft" in RELEASE_WORKFLOW,
     "Release-Workflow prüft Versionstags oder erzeugt keinen kontrollierten Entwurf",
 )
 require(
     "types:\n      - published" in PAGES_WORKFLOW
-    and "actions/deploy-pages@v4" in PAGES_WORKFLOW
+    and "actions/cache@v6" in PAGES_WORKFLOW
+    and "actions/configure-pages@v6" in PAGES_WORKFLOW
+    and "actions/upload-pages-artifact@v5" in PAGES_WORKFLOW
+    and "actions/deploy-pages@v5" in PAGES_WORKFLOW
     and "cp dist/* _site/" in PAGES_WORKFLOW,
     "Web-Installer wird nicht aus einem veröffentlichten Release erzeugt",
 )
